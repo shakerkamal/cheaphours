@@ -1,0 +1,21 @@
+%% Project references between the source projects (tests and simulators left out). Core references nothing, the
+%% providers never reference each other; the architecture tests enforce both. The Host also references Core,
+%% Messaging.Contracts and Providers.Kit directly; those edges are left out, since it reaches them through the others.
+%% Rendered by scripts/render-diagrams.sh.
+flowchart TD
+  host[Host - the api, gateway and worker roles]
+  planning[Planning]
+  persistence[Persistence]
+  messaging[Messaging]
+  contracts[Messaging.Contracts]
+  ocpp[Providers.Ocpp]
+  carcloud[Providers.CarCloud]
+  heat[Providers.HeatPumpCloud]
+  kit[Providers.Kit]
+  core[Core]
+  host --> planning & persistence & messaging & ocpp & carcloud & heat
+  messaging --> contracts
+  persistence --> kit
+  ocpp & carcloud & heat --> kit
+  planning & contracts & kit --> core
+  messaging & persistence --> core

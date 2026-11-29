@@ -1,0 +1,21 @@
+%% The command state machine (D7), the same states and transitions as CommandTransitions.Table in CheapHours.Core.
+%% Rendered by scripts/render-diagrams.sh.
+stateDiagram-v2
+  [*] --> Pending
+  Pending --> Published: Publish
+  Pending --> Cancelled: Cancel
+  Published --> Sent: Accept
+  Published --> Rejected: Reject
+  Published --> Published: RetryLater
+  Published --> DeadLettered: GiveUp
+  Published --> Cancelled: Cancel
+  Sent --> Confirmed: Confirm
+  Sent --> Rejected: Reject
+  Sent --> Reconciling: TimeOut
+  Reconciling --> Confirmed: Confirm
+  Reconciling --> Published: Resend
+  Reconciling --> DeadLettered: GiveUp
+  Confirmed --> [*]
+  Rejected --> [*]
+  DeadLettered --> [*]
+  Cancelled --> [*]

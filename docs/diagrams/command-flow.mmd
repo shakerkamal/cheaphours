@@ -1,0 +1,27 @@
+%% A planned charge command, from the owner confirming the plan to the wallbox's confirming report. The command is
+%% stored with its outbox entry in one transaction, so it is never lost; the idempotency key means a resend is never
+%% applied twice. Rendered by scripts/render-diagrams.sh.
+sequenceDiagram
+  autonumber
+  participant O as Owner
+  participant A as api
+  participant DB as MongoDB
+  participant W as worker
+  participant MQ as RabbitMQ
+  participant G as gateway
+  participant C as Wallbox
+  O->>A: confirm plan<br/>(Idempotency-Key)
+  A->>DB: one transaction:<br/>plan, commands, outbox
+  A-->>O: 202 Accepted
+  W->>DB: outbox relay:<br/>due entries
+  W->>MQ: CommandRequested
+  MQ->>W: dispatcher claims it
+  W->>MQ: to the gateway's queue
+  MQ->>G: GatewayCommand
+  G->>C: RemoteStart-<br/>Transaction
+  C-->>G: Accepted
+  G->>MQ: result: Sent
+  C->>G: Status: Charging
+  G->>MQ: TelemetryReceived
+  W->>DB: report after the send:<br/>Confirmed
+  Note over W,C: No report within 60 s: reconcile<br/>(confirm, resend with the same key, or dead-letter)

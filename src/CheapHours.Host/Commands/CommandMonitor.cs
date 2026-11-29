@@ -2,6 +2,7 @@ using CheapHours.Core.Commands;
 using CheapHours.Host.Goals;
 using CheapHours.Host.Observability;
 using CheapHours.Host.Worker;
+using CheapHours.Messaging;
 using CheapHours.Persistence.Commands;
 using CheapHours.Persistence.Devices;
 using CheapHours.Persistence.Locks;
@@ -45,6 +46,9 @@ internal sealed partial class CommandMonitor(
 
     /// <summary>The reason a command is dead-lettered with when its announcements keep failing.</summary>
     public const string DispatchKeptFailing = "dispatch kept failing";
+
+    // The reconcile span's outcome when another writer changed the command before the reconcile's write.
+    private const string Superseded = "superseded";
 
     private const int ScanLimit = 500;
 
@@ -105,9 +109,10 @@ internal sealed partial class CommandMonitor(
 
             if (CommandConfirmation.IsConfirmed(command, observation, stored.AlreadyInEffect))
             {
-                using var confirm = CommandTracing.Start("command confirm", stored, providerId);
                 command.Confirm(at);
-                metrics.Confirmed(await SaveAsync(stored, cancellationToken).ConfigureAwait(false), providerId);
+                var confirmed = await SaveAsync(stored, cancellationToken).ConfigureAwait(false);
+                RecordStored(confirmed, "command confirm", providerId);
+                metrics.Confirmed(confirmed, providerId);
                 continue;
             }
 
@@ -116,37 +121,43 @@ internal sealed partial class CommandMonitor(
                 continue;
             }
 
+            // The reconcile span records every decision; the step it decides on is recorded only once it is stored.
             using var reconcile = CommandTracing.Start("command reconcile", stored, providerId);
             command.TimeOut(at);
             switch (ReconcileDecider.Decide(command, observation, _retry))
             {
                 case ReconcileDecision.Confirm:
                 {
-                    reconcile.Tag(CommandTracing.OutcomeTag, "confirm");
-                    using var confirm = CommandTracing.Start("command confirm", stored, providerId);
                     command.Confirm(at);
-                    metrics.Confirmed(await SaveAsync(stored, cancellationToken).ConfigureAwait(false), providerId);
+                    var confirmed = await SaveAsync(stored, cancellationToken).ConfigureAwait(false);
+                    reconcile.Tag(CommandTracing.OutcomeTag, confirmed is null ? Superseded : "confirm");
+                    RecordStored(confirmed, "command confirm", providerId);
+                    metrics.Confirmed(confirmed, providerId);
                     break;
                 }
 
                 case ReconcileDecision.Resend:
                 {
-                    reconcile.Tag(CommandTracing.OutcomeTag, "resend");
-                    using var resend = CommandTracing.Start("command resend", stored, providerId);
                     command.Resend(at);
                     var resent = stored with { Announcements = 0, LastAnnouncedAt = now, AlreadyInEffect = false };
-                    await commands.SaveWithOutboxAsync(resent, CommandOutbox.Announce(resent, now, availableAt: now), cancellationToken).ConfigureAwait(false);
-                    LogResent(stored.Id.Value, command.Attempts);
+                    var saved = await commands.SaveWithOutboxAsync(resent, CommandOutbox.Announce(resent, now, availableAt: now), cancellationToken).ConfigureAwait(false);
+                    reconcile.Tag(CommandTracing.OutcomeTag, saved is null ? Superseded : "resend");
+                    if (saved is not null)
+                    {
+                        RecordStored(saved, "command resend", providerId);
+                        LogResent(stored.Id.Value, command.Attempts);
+                    }
+
                     break;
                 }
 
                 case ReconcileDecision.Fail fail:
                 {
-                    reconcile.Tag(CommandTracing.OutcomeTag, "dead-letter");
-                    using var deadLetter = CommandTracing.Start("command dead-letter", stored, providerId);
-                    deadLetter.Tag(CommandTracing.ReasonTag, fail.Reason).Fail("dead-lettered");
                     command.GiveUp(at, fail.Reason);
-                    metrics.DeadLettered(await SaveAsync(stored, cancellationToken).ConfigureAwait(false), providerId, CommandMetrics.NotConfirmed);
+                    var deadLettered = await SaveAsync(stored, cancellationToken).ConfigureAwait(false);
+                    reconcile.Tag(CommandTracing.OutcomeTag, deadLettered is null ? Superseded : "dead-letter");
+                    RecordStored(deadLettered, "command dead-letter", providerId, span => span.Tag(CommandTracing.ReasonTag, fail.Reason).Fail("dead-lettered"));
+                    metrics.DeadLettered(deadLettered, providerId, CommandMetrics.NotConfirmed);
                     break;
                 }
             }
@@ -189,11 +200,15 @@ internal sealed partial class CommandMonitor(
             {
                 var providerId = await ProviderOfAsync(first, cancellationToken).ConfigureAwait(false);
                 using var scope = LogScopes.ForCommand(logger, first.Id, command.Request.DeviceId, providerId);
-                using var deadLetter = CommandTracing.Start("command dead-letter", first, providerId);
-                deadLetter.Tag(CommandTracing.ReasonTag, DispatchKeptFailing).Fail("dead-lettered");
                 command.GiveUp(CommandOutcomes.NotBefore(command, now), DispatchKeptFailing);
-                metrics.DeadLettered(await SaveAsync(first, cancellationToken).ConfigureAwait(false), providerId, CommandMetrics.DispatchKeptFailing);
-                LogDeadLettered(first.Id.Value, first.Announcements);
+                var deadLettered = await SaveAsync(first, cancellationToken).ConfigureAwait(false);
+                RecordStored(deadLettered, "command dead-letter", providerId, span => span.Tag(CommandTracing.ReasonTag, DispatchKeptFailing).Fail("dead-lettered"));
+                metrics.DeadLettered(deadLettered, providerId, CommandMetrics.DispatchKeptFailing);
+                if (deadLettered is not null)
+                {
+                    LogDeadLettered(first.Id.Value, first.Announcements);
+                }
+
                 continue;
             }
 
@@ -205,11 +220,25 @@ internal sealed partial class CommandMonitor(
     {
         var providerId = await ProviderOfAsync(command, cancellationToken).ConfigureAwait(false);
         using var scope = LogScopes.ForCommand(logger, command.Id, command.Command.Request.DeviceId, providerId);
-        using var span = CommandTracing.Start("command reannounce", command, providerId);
-        if (await commands.SaveWithOutboxAsync(command, CommandOutbox.Announce(command, now, availableAt: now), cancellationToken).ConfigureAwait(false) is not null)
+        var saved = await commands.SaveWithOutboxAsync(command, CommandOutbox.Announce(command, now, availableAt: now), cancellationToken).ConfigureAwait(false);
+        if (saved is not null)
         {
+            RecordStored(saved, "command reannounce", providerId);
             LogAnnounced(command.Id.Value, command.Announcements);
         }
+    }
+
+    // A step's span is recorded once its write succeeded (distributed-tracing: "A command's step is traced only when
+    // stored"). A write that lost to another writer records none, and the next run decides again.
+    private static void RecordStored(StoredCommand? saved, string name, string? providerId, Action<SpanScope>? describe = null)
+    {
+        if (saved is null)
+        {
+            return;
+        }
+
+        using var span = CommandTracing.Start(name, saved, providerId);
+        describe?.Invoke(span);
     }
 
     // The command's provider, for its span, log scope and metrics; only loaded when the monitor acts on it.

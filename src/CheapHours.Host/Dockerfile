@@ -27,8 +27,8 @@ RUN dotnet publish src/CheapHours.Host/CheapHours.Host.csproj \
 
 # Ubuntu chiseled: no shell, no package manager, non-root user app (1654). The -extra variant carries tzdata,
 # which Europe/Berlin price days need. The runtime is the newest 10.0 patch (the app rolls forward to it); the
-# packages' 10.0.12 runtime has fixable HIGH vulnerabilities.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14-noble-chiseled-extra@sha256:a9298ccc39c6258ae71228479e2f3f8d2ceb6639a9927262a4b0ff7d319a0e7e
+# packages' 10.0.12 runtime has fixable HIGH vulnerabilities, and 10.0.14's too (CVE-2026-114146, -114147, -114149).
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.15-noble-chiseled-extra@sha256:c8dd08a50d8ffd19bd8da72edee05a7ac15b486a5b1869cf46fdb370bf1fbc76
 WORKDIR /app
 COPY --from=build /app .
 # The image's app user (APP_UID), by id so a runtime can check it is not root.

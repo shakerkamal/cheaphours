@@ -1,10 +1,33 @@
 # Local development stack: MongoDB (single-node replica set), RabbitMQ, an OCPP 1.6 charge-point
-# simulator that connects to the gateway running on this machine (dotnet run ... --role gateway), a
-# car-cloud simulator that the worker polls (dotnet run ... --role worker), a heat-pump-cloud simulator
-# that posts signed webhooks to the gateway, the Aspire dashboard that shows what the roles export, and the
-# owner dashboard's web server (web), which serves the page and forwards /v1 to the API role on this machine.
-# Copy .env.example to .env first; see README "Run locally".
+# simulator that connects to the gateway (dotnet run ... --role gateway, or the gateway service below), a
+# car-cloud simulator that the worker polls, a heat-pump-cloud simulator that posts signed webhooks to the
+# gateway, the Aspire dashboard that shows what the roles export, and the owner dashboard's web server (web),
+# which serves the page and forwards /v1 to the API role.
+#
+# Two ways to run the roles, with the same .env and the same ports (API 5080, gateway 5081):
+# - scripts/demo.sh (or scripts/demo.ps1): fills .env and runs everything, the roles from the published image
+#   (the "app" profile below). The README's quick start.
+# - docker compose up -d --wait starts everything but the roles, which then run from source with dotnet run;
+#   see docs/development.md.
+# Either way the simulators and the web server reach the roles through the host (host.docker.internal).
 name: cheaphours
+
+# The three roles (ADR-001): one image, the role as its argument, configured only through environment variables
+# (the configuration keys with __ for :). The image is the one CI published (ADR-010), pinned to an immutable
+# tag; CHEAPHOURS_IMAGE overrides it (for example cheaphours:local, built with the documented docker build).
+# Bump the pin only after the demo ran against the new image: docs/development.md "Bumping the demo image".
+x-cheaphours-role: &cheaphours-role
+  image: ${CHEAPHOURS_IMAGE:-ghcr.io/shakerkamal/cheaphours:sha-6e7198e}
+  profiles: [app]
+  restart: unless-stopped
+  # No health check: the image has no shell or curl. scripts/demo.sh waits on the API's /health/ready instead.
+
+x-cheaphours-role-environment: &cheaphours-role-environment
+  # The replica set's member is localhost:27017, so a client from another container must connect directly.
+  ConnectionStrings__Mongo: mongodb://mongo:27017/?replicaSet=rs0&directConnection=true
+  ConnectionStrings__RabbitMq: amqp://${RABBITMQ_USER:-}:${RABBITMQ_PASSWORD:-}@rabbitmq:5672/
+  # The Aspire dashboard's OTLP gRPC endpoint inside the network (published on the host as 4317).
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://dashboard:18889
 
 services:
   mongo:
@@ -52,7 +75,7 @@ services:
       WS_URL: ws://host.docker.internal:${GATEWAY_PORT:-5081}/ocpp
       CP_ID: ${CP_ID:?set CP_ID in .env}
       PASSWORD: ${CP_PASSWORD:?set CP_PASSWORD in .env}
-      # Meter values are sent every 15 s while a charging session runs; see README "Run locally".
+      # Meter values are sent every 15 s while a charging session runs; see docs/walkthrough.md.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
@@ -73,7 +96,7 @@ services:
       dockerfile: simulators/CheapHours.Simulators.CarCloud/Dockerfile
     image: cheaphours/car-cloud-simulator:local
     environment:
-      # Admin endpoints plug the demo vehicle in or out and revoke the account; see README "Run locally".
+      # Admin endpoints plug the demo vehicle in or out and revoke the account; see docs/walkthrough.md.
       Admin__Enabled: "true"
       Simulator__ClientSecret: ${CARCLOUD_CLIENT_SECRET:?set CARCLOUD_CLIENT_SECRET in .env}
       Simulator__Accounts__0__Id: acct_demo
@@ -97,7 +120,7 @@ services:
       dockerfile: simulators/CheapHours.Simulators.HeatPumpCloud/Dockerfile
     image: cheaphours/heat-pump-cloud-simulator:local
     environment:
-      # Admin endpoints redeliver an event, change the mode or remove the heat pump; see README "Run locally".
+      # Admin endpoints redeliver an event, change the mode or remove the heat pump; see docs/walkthrough.md.
       Admin__Enabled: "true"
       Simulator__CallbackUrl: http://host.docker.internal:${GATEWAY_PORT:-5081}/webhooks/heatpumpcloud/acct_demo
       Simulator__SigningSecret: ${HEATPUMP_SIGNING_SECRET:?set HEATPUMP_SIGNING_SECRET in .env}
@@ -116,9 +139,10 @@ services:
       start_interval: 2s
 
   dashboard:
-    # The standalone Aspire dashboard: traces, metrics and logs the three roles export over OTLP when started
-    # with OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 (README "Observe a command"). Local only: no login,
-    # bound to loopback, never deployed. The image has no shell, so it declares no health check.
+    # The standalone Aspire dashboard: traces, metrics and logs the three roles export over OTLP, from source when
+    # started with OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317, in the app profile always (docs/walkthrough.md
+    # "Observe a command"). Local only: no login, bound to loopback, never deployed. The image has no shell, so it
+    # declares no health check.
     image: mcr.microsoft.com/dotnet/aspire-dashboard:13.6.1
     environment:
       DASHBOARD__FRONTEND__AUTHMODE: Unsecured
@@ -149,5 +173,80 @@ services:
       start_period: 5s
       start_interval: 1s
 
+  api:
+    <<: *cheaphours-role
+    command: ["--role", "api"]
+    environment:
+      <<: *cheaphours-role-environment
+      # The demo owner's key (D3); only its SHA-256 is configured. The key itself is DEMO_API_KEY in .env.
+      ApiKeys__Keys__0__Name: demo
+      ApiKeys__Keys__0__Hash: ${DEMO_API_KEY_HASH:-}
+      ApiKeys__Keys__0__Owner: own_demo
+      ApiKeys__Keys__0__Scopes__0: read
+      ApiKeys__Keys__0__Scopes__1: execute
+    depends_on:
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      # All interfaces, like the port dotnet run binds: on Linux the web server reaches it through the bridge.
+      - "5080:8080"
+
+  gateway:
+    <<: *cheaphours-role
+    command: ["--role", "gateway"]
+    environment:
+      <<: *cheaphours-role-environment
+      # A fixed replica id names this gateway's command queue (D1, ADR-008).
+      Gateway__ReplicaId: gateway-1
+      # The simulator's charger (appsettings.Development.json is not in the image).
+      Providers__Ocpp__ChargePoints__0__Id: ${CP_ID:-CP001}
+      Providers__Ocpp__ChargePoints__0__OwnerId: own_demo
+      Providers__Ocpp__ChargePoints__0__MaxPowerW: "11000"
+      Providers__Ocpp__ChargePoints__0__PasswordHash: ${CP_PASSWORD_HASH:-}
+      Providers__HeatPumpCloud__SigningSecret: ${HEATPUMP_SIGNING_SECRET:-}
+      Providers__HeatPumpCloud__ExpectedReportInterval: "00:00:15"
+      Providers__HeatPumpCloud__Accounts__0__Owner: own_demo
+      Providers__HeatPumpCloud__Accounts__0__ExternalAccountId: acct_demo
+    depends_on:
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      # All interfaces: the charger simulator and the heat-pump simulator dial host.docker.internal:5081.
+      - "${GATEWAY_PORT:-5081}:8080"
+
+  worker:
+    <<: *cheaphours-role
+    command: ["--role", "worker"]
+    environment:
+      <<: *cheaphours-role-environment
+      Worker__ReplicaId: worker-1
+      Providers__CarCloud__BaseAddress: http://car-cloud:8080/
+      Providers__CarCloud__TokenEndpoint: http://car-cloud:8080/oauth/token
+      Providers__CarCloud__ClientId: cheaphours
+      Providers__CarCloud__ClientSecret: ${CARCLOUD_CLIENT_SECRET:-}
+      Providers__CarCloud__PollInterval: "00:00:15"
+      Providers__CarCloud__Accounts__0__Owner: own_demo
+      Providers__CarCloud__Accounts__0__ExternalAccountId: acct_demo
+      Providers__CarCloud__Accounts__0__RefreshToken: ${CARCLOUD_SEED_REFRESH_TOKEN:-}
+      # Day-ahead prices from Energy-Charts (no key). CI and offline runs set PRICES_IMPORT_ENABLED=false.
+      Prices__ImportEnabled: ${PRICES_IMPORT_ENABLED:-true}
+      # The Data Protection key ring that encrypts the stored vendor tokens survives a recreated container.
+      # /home/app is owned by the image's user (1654), and a new named volume takes over that ownership.
+      DataProtection__KeysPath: /home/app/keys
+    volumes:
+      - worker-home:/home/app
+    depends_on:
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      car-cloud:
+        condition: service_healthy
+
 volumes:
   mongo-data:
+  worker-home:
