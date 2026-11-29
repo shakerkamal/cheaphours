@@ -58,6 +58,9 @@ jobs:
             fi
           done < .env.example > .env
           docker compose config --quiet
+          # The roles of the quick start (scripts/demo.sh). The stack itself is not started here: it runs a pinned
+          # image, and docs/development.md "Bumping the demo image" runs it before the pin moves.
+          docker compose --profile app config --quiet
 
   test:
     runs-on: ubuntu-24.04

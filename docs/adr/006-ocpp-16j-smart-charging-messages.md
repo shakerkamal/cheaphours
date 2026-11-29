@@ -47,6 +47,6 @@ each with an idempotency key from `PlannedCommandKey` (plan, version, slot, type
 
 - The pinned simulator accepts `SetChargingProfile` without changing its power, so a power limit below its
   simulated power is never confirmed and dead-letters after reconciling. Plans never use limits; the tests
-  use a test charger whose answers they control; the README says so.
+  use a test charger whose answers they control; the walkthrough (`docs/walkthrough.md`) says so.
 - Confirmation depends on the charger reporting `StatusNotification`; a charger that changes state silently is
   reconciled and resent after the timeout.

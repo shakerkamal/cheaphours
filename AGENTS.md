@@ -22,8 +22,9 @@ page is binding.
 
 ## Status
 
-**Next:** the CI pipeline (`add-ci-pipeline`) is built and its local gate is green; waiting for the user's review,
-then a pull request whose run is the pipeline's first proof, before `/opsx:archive`.
+**Next:** two changes are applied and their gates are green; waiting for the user's review:
+- the one-command demo and README rewrite (`add-one-command-demo`);
+- the command monitor reporting only stored transitions (`fix-monitor-lost-write-reporting`).
 
 ### Done
 
@@ -153,13 +154,22 @@ then a pull request whose run is the pipeline's first proof, before `/opsx:archi
   `/v1` forwarded to the API on `host.docker.internal:5080`, CSP / `Referrer-Policy` / `nosniff` on every
   response, 502 while the API is stopped); six healthy services. The standalone Aspire dashboard
   (`aspire-dashboard:13.6.1`, UI `localhost:18888`, OTLP `4317`/`4318`, loopback only, no login, no health check)
-  receives what the roles export when started with `OTEL_EXPORTER_OTLP_ENDPOINT` (README "Observe a command").
-  - Local secrets live in a git-ignored `.env` (the charger password, the RabbitMQ account, the
-    car-cloud client secret and seed refresh token, the heat-pump signing secret).
-  - The gateway's password hash and `Providers:HeatPumpCloud` settings, the broker connection string
-    and the worker's `Providers:CarCloud` settings live in `dotnet user-secrets`.
+  receives what the roles export: the roles of the `app` profile always, the roles from source when started with
+  `OTEL_EXPORTER_OTLP_ENDPOINT` (docs/walkthrough.md "Observe a command").
+  - The `app` profile runs `api`, `gateway` and `worker` from the published image, pinned
+    (`${CHEAPHOURS_IMAGE:-ghcr.io/shakerkamal/cheaphours:sha-6e7198e}`), configured only through environment
+    variables from `.env`, on the same host ports as the roles from source (`5080`, `5081`, all interfaces); the
+    simulators and `web` reach either through `host.docker.internal`. The worker's Data Protection keys live in the
+    `worker-home` volume (`/home/app`, owned by 1654). No health check (no shell in the image). Without the profile,
+    `docker compose up` starts no role.
+  - Local secrets live in a git-ignored `.env` (the charger password and its hash, the RabbitMQ account, the
+    car-cloud client secret and seed refresh token, the heat-pump signing secret, the demo API key and its hash),
+    filled by `scripts/demo.sh env`.
+  - Run from source, the gateway's password hash and `Providers:HeatPumpCloud` settings, the broker connection
+    string, the worker's `Providers:CarCloud` settings and the API key live in `dotnet user-secrets`
+    (docs/development.md copies them from `.env`).
   - The simulator sends meter values every 15 s during a charging session started with its admin
-    scripts (README "Run locally").
+    scripts (docs/walkthrough.md "Charge at the wallbox").
 - **OCPP gateway (gateway role):**
   - `/ocpp/{chargePointId}` WebSocket: basic auth against `chargePoints` (SHA-256, constant-time) and the
     `ocpp1.6` subprotocol, both checked before the upgrade; registrations seeded from configuration.
@@ -354,7 +364,7 @@ then a pull request whose run is the pipeline's first proof, before `/opsx:archi
     draft shows `Expired`; a change draft above a confirmed version is the current plan). Two queries per page:
     `IGoalStore.ListAsync` and `IPlanStore.GetCurrentManyAsync` (one aggregation); a goal without a plan is a
     500.
-  - The README walks through today's prices and a demo goal for the simulated car and wallbox.
+  - The walkthrough (`docs/walkthrough.md`) covers today's prices and a demo goal for the simulated car and wallbox.
 - **Owner dashboard (`dashboard/`):** a static page on the public API only, no build step and no packages.
   - Sections: devices (all pages), today's and tomorrow's `DE-LU` prices per Berlin day (23/24/25 h; "not
     published yet"), goals with "more" and a form to set one (field errors from a 422 next to their fields), a
@@ -443,7 +453,32 @@ then a pull request whose run is the pipeline's first proof, before `/opsx:archi
   fault tests (`tests/CheapHours.IntegrationTests/Faults`): a worker stopped between save and publish, the
   broker stopped while three commands are accepted, a charger dropping mid-command and reconnecting
   `Available`; each command reaches its device exactly once.
-- **Tests:** 1780 green and 31 skipped by design (contract rules that do not fit a provider), plus 51 Node
+- **Quick start and documentation:**
+  - `scripts/demo.sh` (bash 3.2+, `curl`, `openssl`) and `scripts/demo.ps1` (PowerShell 7 and 5.1) take the same
+    commands: `up` (default), `down`, `reset` and `env`.
+    - They create or complete `.env`: random hex secrets and their SHA-256 hashes, filling only missing or empty
+      entries and never changing a value already set.
+    - They start the `app` profile with `--wait --pull missing`.
+    - They wait, bounded by `DEMO_WAIT_SECONDS` (default 120), for `/health/ready` and for `/v1/devices` to list a
+      Charger, a Vehicle and a HeatPump.
+    - After a restart over stored data, they re-link the car-cloud account by restarting the worker once.
+    - They print the URLs and the demo key.
+    - Exit codes: 1 when the system is not usable in time (naming the check and the logs command), 2 for a missing
+      prerequisite.
+  - CI's lint job validates the compose file with and without the `app` profile. The demo stack is not started in
+    CI; `docs/development.md` "Bumping the demo image" runs it before the pin moves.
+  - `README.md` is written for a first-time reader: badges, a dashboard screenshot, highlights linked to their
+    evidence, a three-command quick start, three architecture diagrams, the stack, the scope and the licences. The
+    detail lives in `docs/development.md` (build, test, roles from source, CI, the image, keeping the demo working,
+    repository settings) and `docs/walkthrough.md` (the guided tour, for both ways of running).
+  - Diagrams are committed SVGs, light and dark, shown with `<picture>`. They are rendered from
+    `docs/diagrams/*.mmd` by `scripts/render-diagrams.sh` (pinned Mermaid CLI image; SVG text labels; a fixed seed,
+    so re-rendering an unchanged source changes nothing).
+  - `DocumentationLinkTests` fails on a broken relative link or image (Markdown, and HTML `src`/`srcset`/`href`) in
+    `README.md`, `AGENTS.md` or `docs/**/*.md`, and on a diagram source without both of its images.
+  - `LICENSE` is MIT; the OCPP schemas (CC BY-ND 4.0) and the Energy-Charts fixtures (CC BY 4.0) keep their own
+    licences.
+- **Tests:** 1798 green and 31 skipped by design (contract rules that do not fit a provider), plus 51 Node
   tests for the dashboard (`node --test "dashboard/test/*.test.mjs"`): unit,
   property, architecture, API contract, provider contract, and integration tests against a
   real MongoDB and RabbitMQ in Testcontainers, with a real gateway on Kestrel, a real worker host and
@@ -455,8 +490,8 @@ then a pull request whose run is the pipeline's first proof, before `/opsx:archi
 
 ### Left to build
 
-- **Delivery:** Helm chart (deploys the published `sha-` image), k6 load test, README with architecture diagram and
-  demo.
+- **Delivery:** Helm chart (deploys the published `sha-` image), k6 load test, the two-minute demo video (the user
+  records it; the README has a commented place for its link).
 - **CheapHours Assistant (separate repo):** MCP server and agent host over the public API only.
 
 ### Later, if the project continues (not planned; decided with the user)
@@ -524,6 +559,13 @@ commit the lock files (CI restores with `--locked-mode`).
 The dashboard uses no npm packages; its tests need Node 22+ only. Container images are pinned in
 `docker-compose.yml` (the dashboard's web server: `nginx:1.30.5-alpine`, nginx's stable line).
 
+The demo runs the roles from `ghcr.io/shakerkamal/cheaphours:sha-6e7198e` (the `app` profile's default). Dependabot
+cannot bump a `sha-` tag: bump it by hand when the roles changed and the demo should show it, only after running the
+demo against the new image (`docs/development.md` "Bumping the demo image"); a `vX.Y.Z` tag would allow pinning
+`X.Y.Z` instead. The diagrams are rendered with
+`minlag/mermaid-cli:11.12.0@sha256:bad64c9d9ad917c8dfbe9d9e9c162b96f6615ff019b37058638d16eb27ce7783`
+(`scripts/render-diagrams.sh`); after changing it, re-render and commit any image that changed.
+
 The image and the pipeline pin by digest: `mcr.microsoft.com/dotnet/sdk:10.0.401` (build stage) and
 `mcr.microsoft.com/dotnet/aspnet:10.0.14-noble-chiseled-extra` (runtime; the newest 10.0 patch, ahead of the
 packages, because 10.0.12's runtime has fixable HIGH vulnerabilities) in `src/CheapHours.Host/Dockerfile`;
@@ -554,10 +596,15 @@ then the code. `openspec/` stays out of git.
 ```
 dotnet build                                   # must report 0 warnings
 dotnet test                                    # all tests; integration tests need Docker running
+scripts/demo.sh                                # the quick start: fills .env, runs everything (roles from the pinned image), waits, prints URLs and the demo key; also down | reset | env
+scripts/demo.ps1                               # the same for PowerShell 7 / Windows PowerShell 5.1
+CHEAPHOURS_IMAGE=cheaphours:local PRICES_IMPORT_ENABLED=false bash scripts/demo.sh   # the demo against a local image (bump procedure: docs/development.md)
+scripts/render-diagrams.sh                     # docs/diagrams/*.mmd -> docs/images/*-light.svg and *-dark.svg (pinned Mermaid CLI image)
+dotnet test --project tests/CheapHours.ArchitectureTests --filter-class "*DocumentationLinkTests"   # relative links and diagram images in README, AGENTS.md, docs
 dotnet test --project tests/CheapHours.UnitTests --filter-class "*RoleParserTests"   # one class (MTP/xUnit v3 syntax)
 dotnet test --filter-method "*Role*"           # by method name; VSTest-style --filter is not supported
 dotnet run --project src/CheapHours.Host -- --role api      # or gateway | worker (Development via launchSettings)
-docker compose up -d --wait                    # local MongoDB, RabbitMQ, the three vendor simulators, the Aspire dashboard and the owner dashboard on localhost:5070 (needs .env, see README)
+docker compose up -d --wait                    # local MongoDB, RabbitMQ, the three vendor simulators, the Aspire dashboard and the owner dashboard on localhost:5070 (needs .env: scripts/demo.sh env; roles from source per docs/development.md)
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 dotnet run --project src/CheapHours.Host -- --role worker   # export to the dashboard (any role); open http://localhost:18888
 dotnet test --project tests/CheapHours.IntegrationTests --filter-class "*CommandTraceTests"   # one trace from the API call to the charger's confirmation; bounded metric tags
 dotnet run --project src/CheapHours.Host -- --role gateway --urls http://localhost:5081   # the charger connects and heat-pump webhooks arrive here
@@ -578,7 +625,7 @@ curl -s -X POST -H "X-Api-Key: <execute key>" -H "Idempotency-Key: $(uuidgen)" h
 dotnet run --project simulators/CheapHours.Simulators.CarCloud -- --Simulator:ClientSecret=<s> --Simulator:Accounts:0:RefreshToken=<t> --Admin:Enabled=true   # simulator without Docker
 dotnet run --project simulators/CheapHours.Simulators.HeatPumpCloud -- --Simulator:CallbackUrl=http://localhost:5081/webhooks/heatpumpcloud/acct_demo --Simulator:SigningSecret=<s> --Admin:Enabled=true   # heat-pump simulator without Docker
 curl -s -X POST http://localhost:5091/admin/heat-pumps/hp_1/redeliver   # resend the last event unchanged (adds no reading)
-dotnet run --project src/CheapHours.Host -- --role api --urls http://localhost:5080   # device API (demo key: README "Run locally")
+dotnet run --project src/CheapHours.Host -- --role api --urls http://localhost:5080   # device API (demo key: DEMO_API_KEY in .env)
 UPDATE_SNAPSHOT=1 dotnet test --project tests/CheapHours.ApiTests   # deliberately refresh docs/api/openapi.v1.json
 openspec validate --all --strict               # check all changes and specs
 openspec status --change <name>                # artifact progress
@@ -601,13 +648,17 @@ tests/                               UnitTests, ArchitectureTests, ApiTests, Con
 docker/ocpp-simulator/               pinned build of the OCPP 1.6 charge-point simulator
 dashboard/site, dashboard/test       owner dashboard (static HTML, CSS, ES modules) and its Node tests
 docker/web/nginx.conf                web server for the dashboard, forwarding /v1 to the API
-docker-compose.yml, .env.example     local stack; .env is git-ignored
+docker-compose.yml, .env.example     local stack (profile "app": the three roles from the published image); .env is git-ignored
 docs/api/openapi.v1.json             committed public contract
 docs/adr/                            decision records
 docs/reliability.md                  reliability table → tests (checked by ReliabilityCatalogueTests)
+docs/development.md                  developer guide: build, test, roles from source, CI, the image, bumping the demo image
+docs/walkthrough.md                  guided tour of the running system (containers or from source)
+docs/diagrams/, docs/images/         Mermaid sources and their rendered light/dark SVGs; the dashboard screenshot
 src/CheapHours.Host/Dockerfile       the one image for every role (built and published by CI only, ADR-010)
 .github/workflows/                   ci.yml (lint, tests, image, publish) and codeql.yml; .github/dependabot.yml
-scripts/ci/                          image-smoke.sh, run by CI and locally
+scripts/                             demo.sh and demo.ps1 (quick start), render-diagrams.sh; ci/image-smoke.sh, run by CI and locally
+LICENSE                              MIT
 openspec/                            specs and changes (local only, git-ignored)
 ```
 

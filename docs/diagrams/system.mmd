@@ -1,0 +1,29 @@
+%% The system and its integrations: three roles from one image, the devices and vendor clouds they talk to, the price
+%% source, and the clients of the public API. Rendered by scripts/render-diagrams.sh.
+flowchart LR
+  subgraph clients[API clients]
+    dash[Owner dashboard]
+    asst[AI assistant via MCP - planned]
+  end
+  subgraph ch[CheapHours roles]
+    api[api - public /v1 REST]
+    gw[gateway - OCPP and webhooks]
+    wk[worker - telemetry, polling, prices, planning, dispatch]
+  end
+  subgraph vendors[Vendors and prices]
+    wb[Wallbox - OCPP 1.6J over WebSocket]
+    hp[Heat-pump cloud - signed webhooks]
+    car[Car cloud - OAuth 2.0, polled]
+    ec[Energy-Charts - day-ahead prices]
+  end
+  db[(MongoDB - replica set, time series)]
+  mq[(RabbitMQ)]
+  otel[Aspire dashboard - OTLP]
+  dash & asst --> api
+  gw <--> wb
+  gw <--> hp
+  wk --> car
+  wk --> ec
+  api & gw & wk --> db
+  gw & wk <--> mq
+  ch -.-> otel
