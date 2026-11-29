@@ -399,7 +399,8 @@ page is binding.
     continues the import's trace; a `telemetry store` batch links to its messages' traces. Failed spans carry the
     exception type only.
   - Log scopes (`LogScopes`): `commandId`, `deviceId`, `providerId` around work on a command; `providerId` and
-    `externalId` around frames, webhooks and poll results.
+    `externalId` around frames, webhooks and poll results. A line break in a value is stored as the text `\r` or `\n`
+    (CodeQL `cs/log-forging`; `LogScopesTests`).
   - Metrics, tagged only `provider.id`, `outcome`, `command.type`, `reason`, recorded after the stored change:
     vendor calls (`cheaphours.provider.requests` / `.request.duration`, OCPP command calls as `ocpp`: `success` or
     `transient`, none for already-in-effect); `cheaphours.provider.circuit.state` per HTTP provider from the breaker
@@ -478,7 +479,7 @@ page is binding.
     `README.md`, `AGENTS.md` or `docs/**/*.md`, and on a diagram source without both of its images.
   - `LICENSE` is MIT; the OCPP schemas (CC BY-ND 4.0) and the Energy-Charts fixtures (CC BY 4.0) keep their own
     licences.
-- **Tests:** 1798 green and 31 skipped by design (contract rules that do not fit a provider), plus 51 Node
+- **Tests:** 1802 green and 31 skipped by design (contract rules that do not fit a provider), plus 51 Node
   tests for the dashboard (`node --test "dashboard/test/*.test.mjs"`): unit,
   property, architecture, API contract, provider contract, and integration tests against a
   real MongoDB and RabbitMQ in Testcontainers, with a real gateway on Kestrel, a real worker host and
