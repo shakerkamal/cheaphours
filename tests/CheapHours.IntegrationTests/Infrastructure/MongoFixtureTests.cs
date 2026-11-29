@@ -29,4 +29,19 @@ public sealed class MongoFixtureTests(MongoFixture mongo)
 
         Assert.Equal(1, await collection.CountDocumentsAsync(FilterDefinition<BsonDocument>.Empty, cancellationToken: ct));
     }
+
+    [Fact]
+    public async Task Ttl_monitor_is_off_so_fixed_test_dates_never_expire()
+    {
+        // The tests write documents dated by fixed clocks (2026-10-23, 2026-11-07, ...). MongoDB's TTL monitor compares
+        // with the real clock, so once those dates are older than a collection's retention it deletes documents in the
+        // middle of a test, every 60 s.
+        var admin = mongo.Client.GetDatabase("admin");
+
+        var reply = await admin.RunCommandAsync<BsonDocument>(
+            new BsonDocument { { "getParameter", 1 }, { "ttlMonitorEnabled", 1 } },
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.False(reply["ttlMonitorEnabled"].AsBoolean);
+    }
 }

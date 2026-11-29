@@ -427,6 +427,11 @@ then a pull request whose run is the pipeline's first proof, before `/opsx:archi
     which sets `GLIBC_TUNABLES=glibc.pthread.rseq=1`, because MongoDB 8 refuses to start on the runner's kernel 7.0
     (SERVER-121912); and the heat-pump simulator creates its delivery timer in `StartAsync`, because .NET 10 runs
     `BackgroundService.ExecuteAsync` on the thread pool and a test could advance the fake clock before the timer existed.
+  - The test MongoDB also runs with its TTL monitor off (`--setParameter ttlMonitorEnabled=false`, checked by
+    `MongoFixtureTests`). The tests date documents with fixed clocks, and once a date was older than a collection's
+    retention (outbox 7 days, telemetry 30 days), the monitor deleted documents mid-test by the real clock. That
+    made `OutboxStoreTests`, `TelemetryBucketPropertyTests` and `WorkerTelemetryTests` fail at random in full
+    runs.
 - **ADRs:** 001 (modular monolith), 002 (time-series telemetry), 003 (RabbitMQ), 004 (own outbox and
   inbox), 005 (greedy cheapest-slot planner), 006 (OCPP 1.6J smart-charging messages), 008 (gateway command
   routing), 009 (OpenTelemetry; messages keep their trace context), 010 (images built only by CI, scanned, attested).
