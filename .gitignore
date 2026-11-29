@@ -495,3 +495,5 @@ docs/plan.md
 
 # Local secrets for docker compose
 .env
+
+/graphify-out/
