@@ -428,8 +428,8 @@ page is binding.
     `# v…` comment, workflow permissions exactly `contents: read`, publish-only write scopes, `timeout-minutes` on every
     job, no `pull_request_target`; each rule proven by a planted workflow.
   - `src/CheapHours.Host/Dockerfile`: the build stage on `$BUILDPLATFORM` (SDK pinned by digest, locked restore layer,
-    framework-dependent publish once for both platforms); runtime `aspnet:10.0.14-noble-chiseled-extra` by digest (no
-    shell, tzdata for Berlin, user 1654; the newest 10.0 patch because 10.0.12's runtime fails the scan), entrypoint
+    framework-dependent publish once for both platforms); runtime `aspnet:10.0.15-noble-chiseled-extra` by digest (no
+    shell, tzdata for Berlin, user 1654; the newest 10.0 patch, because the scan fails 10.0.12 and 10.0.14), entrypoint
     `dotnet CheapHours.Host.dll`, the role as arguments, port 8080. `appsettings.Development.json` is not published.
     Every Dockerfile's `USER` is numeric (hadolint DL3066).
   - Every project commits `packages.lock.json`; `NuGetAudit` (all, low) makes a vulnerable package fail the restore;
@@ -567,8 +567,8 @@ demo against the new image (`docs/development.md` "Bumping the demo image"); a `
 (`scripts/render-diagrams.sh`); after changing it, re-render and commit any image that changed.
 
 The image and the pipeline pin by digest: `mcr.microsoft.com/dotnet/sdk:10.0.401` (build stage) and
-`mcr.microsoft.com/dotnet/aspnet:10.0.14-noble-chiseled-extra` (runtime; the newest 10.0 patch, ahead of the
-packages, because 10.0.12's runtime has fixable HIGH vulnerabilities) in `src/CheapHours.Host/Dockerfile`;
+`mcr.microsoft.com/dotnet/aspnet:10.0.15-noble-chiseled-extra` (runtime; the newest 10.0 patch, ahead of the
+packages, because the 10.0.12 and 10.0.14 runtimes have fixable HIGH vulnerabilities) in `src/CheapHours.Host/Dockerfile`;
 `rhysd/actionlint:1.7.12`, `hadolint/hadolint:v2.15.1` in `ci.yml`, and Trivy 0.76.2 (`aquasec/trivy` locally,
 `version:` of the Trivy action in CI). Actions are pinned by commit SHA with the version in a comment: `actions/checkout`
 v7.0.1, `actions/setup-dotnet` v6.1.0, `actions/setup-node` v7.1.0, `actions/upload-artifact` v7.0.2,
