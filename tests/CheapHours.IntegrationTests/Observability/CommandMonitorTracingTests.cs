@@ -106,4 +106,52 @@ public sealed class CommandMonitorTracingTests(MongoFixture mongo, RabbitMqFixtu
         Assert.Equal(device.Value, logged.Scopes["deviceId"]);
         Assert.Equal(ThrowingCommandSender.Id, logged.Scopes["providerId"]);
     }
+
+    // distributed-tracing: "Dead-letter write lost to another writer"; structured-logging: the same scenario.
+    [Fact]
+    public async Task A_dead_letter_save_lost_to_another_writer_is_neither_traced_nor_logged()
+    {
+        using var spans = new SpanRecorder();
+        RacingCommandStore? racing = null;
+        await using var worker = await VendorCloudWorker.StartAsync(
+            mongo,
+            rabbit,
+            nameof(CommandMonitorTracingTests),
+            new Dictionary<string, string>
+            {
+                ["Commands:MonitorInterval"] = "00:00:00.200",
+                ["Commands:DispatchTimeout"] = "00:00:01",
+                ["Messaging:FirstRetryDelay"] = "00:00:00.100",
+                ["Messaging:SecondRetryDelay"] = "00:00:00.200",
+                ["Messaging:ThirdRetryDelay"] = "00:00:00.300",
+            },
+            services =>
+            {
+                services.AddSingleton<ICommandSender>(new ThrowingCommandSender());
+                services.AddSingleton<ICommandStore>(sp => racing = new RacingCommandStore(
+                    sp.GetRequiredService<IMongoDatabase>(),
+                    c => c.Command.State == CommandState.DeadLettered));
+            });
+        var device = await new DeviceStateStore(worker.Database).EnsureAsync(
+            new Device(DeviceId.New(TimeProvider.System), VendorCloudWorker.Owner, ThrowingCommandSender.Id, "veh_raced", DeviceType.Vehicle, Capabilities.StartStop, new DeviceAttributes(77_000, 11_000)),
+            TimeSpan.FromMinutes(1),
+            DateTimeOffset.UtcNow,
+            Ct);
+        await new ProviderAccountStore(worker.Database, TimeProvider.System).SeedAsync(new ProviderAccount(ThrowingCommandSender.Id, VendorCloudWorker.Owner, "acct_broken"), "unused", Ct);
+        var traceparent = SpanRecorder.NewTraceparent();
+        var now = DateTimeOffset.UtcNow;
+        var command = new StoredCommand(
+            Command.Create(new DeviceCommand(CommandId.New(TimeProvider.System), device, CommandType.StartCharging, $"key_{Guid.NewGuid():N}"), now),
+            VendorCloudWorker.Owner,
+            traceparent);
+        await worker.Commands.CreateWithOutboxAsync(command, CommandOutbox.Announce(command, now), Ct);
+
+        await WorkerHost.EventuallyAsync(() => worker.ReadAsync(command.Id), c => c.Command.State == CommandState.DeadLettered, TimeSpan.FromSeconds(60));
+
+        Assert.Equal(1, racing!.Lost);
+        var trace = await spans.WaitForTraceAsync(SpanRecorder.TraceIdOf(traceparent), ["command dead-letter"]);
+        var deadLetter = Assert.Single(trace, a => a.DisplayName == "command dead-letter");
+        Assert.Equal(ActivityStatusCode.Error, deadLetter.Status);
+        Assert.Single(worker.Logs.Entries, e => e.Category.EndsWith(".CommandMonitor", StringComparison.Ordinal) && e.Message.Contains("dead-lettered", StringComparison.Ordinal));
+    }
 }

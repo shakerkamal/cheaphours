@@ -204,7 +204,10 @@ then a pull request whose run is the pipeline's first proof, before `/opsx:archi
     same write) or dead-letter; announces a due, free, unclaimed command 5 s after it became sendable, then
     every dispatch timeout (2 min), counting only those, and dead-letters after three ("dispatch kept
     failing"); expires claims. A command waiting for a busy device is never announced. A route that throws
-    releases its claim, so the message reaches the dead-letter queue.
+    releases its claim, so the message reaches the dead-letter queue. A step's span (`command confirm`, `resend`,
+    `reannounce`, `dead-letter`) and its log entry are recorded only after the versioned write that stores it
+    succeeded; a write lost to another writer records none, and the `command reconcile` span then has the outcome
+    `superseded`. The metrics already counted only stored changes.
   - API: `POST /v1/plans/{id}/confirm` (202 with the plan and its commands; 404, 409, 410),
     `POST /v1/devices/{id}/commands` (202 with `Location`; body checked field by field; 404; 422
     `capability-not-supported` or `unprocessable` for a removed device or a power above the maximum; the
