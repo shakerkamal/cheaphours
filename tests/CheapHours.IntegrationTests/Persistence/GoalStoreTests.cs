@@ -6,6 +6,7 @@ using CheapHours.Persistence;
 using CheapHours.Persistence.Commands;
 using CheapHours.Persistence.Goals;
 using CheapHours.Persistence.Plans;
+using CheapHours.Planning;
 using MongoDB.Bson;
 using static CheapHours.IntegrationTests.Persistence.GoalPlanSamples;
 
@@ -255,7 +256,242 @@ public sealed class GoalStoreTests(MongoFixture mongo) : IAsyncLifetime
         Assert.Equal(2, (await Plans.GetCurrentAsync(goal.Goal.Id, Ct))!.Plan.Version);
     }
 
+    [Fact]
+    public async Task Goal_stored_without_a_cancel_time_reads_as_open()
+    {
+        var goal = NewGoal("nc", "car", "box", Now.AddHours(13));
+        await Goals.CreateAsync(goal, Version(goal, 1), Now, Ct);
+
+        var document = await _database.GetCollection<BsonDocument>(MongoIndexes.Goals).Find(new BsonDocument("_id", goal.Goal.Id.Value)).SingleAsync(Ct);
+        Assert.False(document.Contains("cancelledAt"));
+        var stored = await Goals.GetAsync(Owner, goal.Goal.Id, Ct);
+        Assert.Null(stored!.CancelledAt);
+        Assert.True(stored.IsOpenAt(Now));
+    }
+
+    [Fact]
+    public async Task Cancelled_goal_is_left_out_of_the_open_and_departing_lists()
+    {
+        var cancelled = NewGoal("x1", "car", "box", Now.AddHours(2));
+        var open = NewGoal("x2", "car2", "box2", Now.AddHours(3));
+        foreach (var g in new[] { cancelled, open })
+        {
+            await Goals.CreateAsync(g, Version(g, 1), Now, Ct);
+        }
+
+        Assert.Equal(GoalWriteOutcome.Stored, await CancelAsync(cancelled, 2, running: null, Now.AddMinutes(5)));
+
+        Assert.Equal([$"goal_x2{_s}"], Mine(await Goals.ListOpenAsync(Now, Ct)));
+        Assert.Equal([$"goal_x2{_s}"], Mine(await Goals.ListDepartingAsync(Owner, Now, Now.AddHours(10), Ct)));
+        var stored = await Goals.GetAsync(Owner, cancelled.Goal.Id, Ct);
+        Assert.Equal(Now.AddMinutes(5), stored!.CancelledAt);
+        Assert.False(stored.IsOpenAt(Now.AddMinutes(5)));
+    }
+
+    // charging-goals: "Goal with a draft only".
+    [Fact]
+    public async Task Cancelling_a_draft_only_goal_supersedes_the_draft_and_stores_no_command()
+    {
+        var goal = NewGoal("cx", "car", "box", Now.AddHours(13));
+        await Goals.CreateAsync(goal, Version(goal, 1), Now, Ct);
+        var at = Now.AddMinutes(3);
+
+        Assert.Equal(GoalWriteOutcome.Stored, await CancelAsync(goal, 2, running: null, at));
+
+        var versions = await Plans.ListVersionsAsync(goal.Goal.Id, Ct);
+        Assert.Equal([PlanStatus.Superseded, PlanStatus.Cancelled], versions.Select(v => v.Plan.Status));
+        Assert.Equal(PlanReason.Cancelled, versions[1].Reason);
+        Assert.Empty(versions[1].Plan.Slots);
+        Assert.Null(versions[1].Plan.ExpiresAtUtc);
+        Assert.Empty(await new CommandStore(_database).ListForPlanAsync(goal.PlanId, Ct));
+        var stored = await Goals.GetAsync(Owner, goal.Goal.Id, Ct);
+        Assert.Equal((at, at), (stored!.CancelledAt!.Value, stored.UpdatedAt));
+    }
+
+    // charging-goals: "Confirmed plan with a change draft above it".
+    [Fact]
+    public async Task Cancelling_a_confirmed_plan_supersedes_it_and_its_change_draft_and_keeps_the_goals_values()
+    {
+        var (goal, running) = await ConfirmedAsync("cc");
+        await Goals.AddChangeDraftAsync(Version(goal, 2) with { ProposedTargetSocPercent = 90 }, Ct);
+
+        Assert.Equal(GoalWriteOutcome.Stored, await CancelAsync(goal, 3, running, Now.AddMinutes(5)));
+
+        Assert.Equal([PlanStatus.Superseded, PlanStatus.Superseded, PlanStatus.Cancelled], (await Plans.ListVersionsAsync(goal.Goal.Id, Ct)).Select(v => v.Plan.Status));
+        Assert.Null(await Plans.GetRunningAsync(goal.Goal.Id, Ct));
+        var stored = await Goals.GetAsync(Owner, goal.Goal.Id, Ct);
+        Assert.Equal((80, goal.Goal.DepartureUtc), (stored!.Goal.TargetSocPercent, stored.Goal.DepartureUtc));
+    }
+
+    // charging-goals: "Start still pending".
+    [Fact]
+    public async Task Cancelling_withdraws_the_running_versions_unsent_commands_with_the_reason()
+    {
+        var goal = NewGoal("cp", "car", "box", Now.AddHours(13));
+        var draft = Version(goal, 1);
+        await Goals.CreateAsync(goal, draft, Now, Ct);
+        var batch = CommandSamples.ForPlan(draft, goal.Goal.ChargerDeviceId, Now);
+        await Goals.ConfirmAsync(draft, null, null, batch, Now, Ct);
+        var running = (await Plans.GetRunningAsync(goal.Goal.Id, Ct))!;
+        var starts = batch.Commands.Where(c => c.Command.Request.Type == CommandType.StartCharging).Select(c => c.Id).ToArray();
+
+        Assert.Equal(GoalWriteOutcome.Stored, await CancelAsync(goal, 2, running, Now.AddMinutes(5), starts));
+
+        var commands = await new CommandStore(_database).ListForPlanAsync(goal.PlanId, Ct);
+        Assert.Equal(4, commands.Count);
+        Assert.All(commands, c => Assert.Equal(CommandState.Cancelled, c.Command.State));
+        Assert.All(commands, c => Assert.Equal($"Cancelled by {goal.PlanId}:v2", c.Command.History[^1].Reason));
+        Assert.Equal(0, await Outbox.CountDocumentsAsync(Builders<BsonDocument>.Filter.In("commandId", commands.Select(c => c.Id.Value)), cancellationToken: Ct));
+    }
+
+    [Fact]
+    public async Task Cancelling_stores_the_stop_with_its_announcement()
+    {
+        var (goal, running) = await ConfirmedAsync("cs");
+        var at = Now.AddMinutes(20);
+        var cancelled = CancelledVersion(goal, 2, at);
+        var stop = StopFor(goal, cancelled, at);
+
+        Assert.Equal(GoalWriteOutcome.Stored, await Goals.CancelAsync(cancelled, goal with { CancelledAt = at, UpdatedAt = at }, running, [], stop, at, Ct));
+
+        var stored = Assert.Single(await new CommandStore(_database).ListForPlanVersionAsync(goal.PlanId, 2, Ct));
+        Assert.Equal((CommandType.StopCharging, CommandState.Pending, at), (stored.Command.Request.Type, stored.Command.State, stored.Command.DueAt));
+        Assert.Equal($"{goal.PlanId}:v2:slot_2026-11-03T18:15Z:StopCharging", stored.Command.IdempotencyKey);
+        Assert.Equal(1, await Outbox.CountDocumentsAsync(new BsonDocument("commandId", stored.Id.Value), cancellationToken: Ct));
+    }
+
+    // charging-goals: "After cancellation".
+    [Fact]
+    public async Task Cancelling_frees_the_vehicle_and_the_charger_at_once()
+    {
+        var goal = NewGoal("cf1", "car", "box", Now.AddHours(13));
+        await Goals.CreateAsync(goal, Version(goal, 1), Now, Ct);
+        var at = Now.AddMinutes(5);
+        await CancelAsync(goal, 2, running: null, at);
+        var next = NewGoal("cf2", "car", "box", Now.AddHours(14));
+
+        Assert.Equal(GoalWriteOutcome.Stored, await Goals.CreateAsync(next, Version(next, 1, madeAt: at), at, Ct));
+
+        Assert.Equal($"goal_cf2{_s}", (await Claims.Find(new BsonDocument("_id", $"dev_box{_s}")).SingleAsync(Ct))["goalId"].AsString);
+    }
+
+    [Fact]
+    public async Task Cancel_below_a_newer_version_writes_nothing()
+    {
+        var goal = NewGoal("cv", "car", "box", Now.AddHours(13));
+        await Goals.CreateAsync(goal, Version(goal, 1), Now, Ct);
+        Assert.True(await Plans.AddVersionAsync(Version(goal, 2, reason: PlanReason.PricesPublished), Ct));
+
+        Assert.Equal(GoalWriteOutcome.PlanChanged, await CancelAsync(goal, 2, running: null, Now.AddMinutes(5)));
+
+        await AssertUntouchedAsync(goal, [PlanStatus.Superseded, PlanStatus.Draft]);
+    }
+
+    [Fact]
+    public async Task Cancel_of_a_draft_confirmed_meanwhile_writes_nothing()
+    {
+        var goal = NewGoal("cm", "car", "box", Now.AddHours(13));
+        var draft = Version(goal, 1);
+        await Goals.CreateAsync(goal, draft, Now, Ct);
+        await Goals.ConfirmAsync(draft, null, null, CommandBatch.None, Now.AddMinutes(1), Ct);
+
+        // Read before the confirmation: no running version.
+        Assert.Equal(GoalWriteOutcome.PlanChanged, await CancelAsync(goal, 2, running: null, Now.AddMinutes(2)));
+
+        await AssertUntouchedAsync(goal, [PlanStatus.Confirmed]);
+    }
+
+    // charging-goals: "Start being handed to the charger", read before the claim.
+    [Fact]
+    public async Task Cancel_that_expected_a_start_a_dispatcher_claimed_meanwhile_writes_nothing()
+    {
+        var goal = NewGoal("cl", "car", "box", Now.AddHours(13));
+        var draft = Version(goal, 1);
+        await Goals.CreateAsync(goal, draft, Now, Ct);
+        var batch = CommandSamples.ForPlan(draft, goal.Goal.ChargerDeviceId, Now);
+        await Goals.ConfirmAsync(draft, null, null, batch, Now, Ct);
+        var running = (await Plans.GetRunningAsync(goal.Goal.Id, Ct))!;
+        var commands = new CommandStore(_database);
+        var start = batch.Commands[0];
+        var loaded = (await commands.FindAsync(start.Id, Ct))!;
+        loaded.Command.Publish(start.Command.DueAt);
+        await commands.SaveAsync(loaded, Ct);
+        Assert.NotNull(await commands.TryClaimAsync(start.Id, "worker-0", start.Command.DueAt, TimeSpan.FromSeconds(45), Ct));
+
+        Assert.Equal(GoalWriteOutcome.PlanChanged, await CancelAsync(goal, 2, running, start.Command.DueAt.AddSeconds(1), [start.Id]));
+
+        await AssertUntouchedAsync(goal, [PlanStatus.Confirmed]);
+        Assert.Equal(CommandState.Published, (await commands.FindAsync(start.Id, Ct))!.Command.State);
+        foreach (var other in batch.Commands.Skip(1))
+        {
+            Assert.Equal(CommandState.Pending, (await commands.FindAsync(other.Id, Ct))!.Command.State);
+        }
+    }
+
+    // charging-goals: "Write fails part-way".
+    [Fact]
+    public async Task Cancel_that_fails_part_way_leaves_the_goal_its_plan_and_its_commands_unchanged()
+    {
+        var goal = NewGoal("cw", "car", "box", Now.AddHours(13));
+        var draft = Version(goal, 1);
+        await Goals.CreateAsync(goal, draft, Now, Ct);
+        var batch = CommandSamples.ForPlan(draft, goal.Goal.ChargerDeviceId, Now);
+        await Goals.ConfirmAsync(draft, null, null, batch, Now, Ct);
+        var running = (await Plans.GetRunningAsync(goal.Goal.Id, Ct))!;
+        var at = Now.AddMinutes(20);
+        var cancelled = CancelledVersion(goal, 2, at);
+        var stop = StopFor(goal, cancelled, at);
+        var commands = new CommandStore(_database);
+
+        // A command elsewhere already holds the stop's key, so the last insert fails after the goal was marked.
+        var squatter = new StoredCommand(
+            Command.Create(new DeviceCommand(CommandId.Parse($"cmd_squat{_s}"), goal.Goal.ChargerDeviceId, CommandType.StopCharging, stop.Commands[0].Command.IdempotencyKey), Now),
+            Owner,
+            null);
+        await commands.CreateWithOutboxAsync(squatter, CommandSamples.Announcement(squatter), Ct);
+
+        await Assert.ThrowsAnyAsync<MongoException>(() => Goals.CancelAsync(cancelled, goal with { CancelledAt = at, UpdatedAt = at }, running, [], stop, at, Ct));
+
+        await AssertUntouchedAsync(goal, [PlanStatus.Confirmed]);
+        Assert.All(await commands.ListForPlanAsync(goal.PlanId, Ct), c => Assert.Equal(CommandState.Pending, c.Command.State));
+        Assert.Equal(4, await Outbox.CountDocumentsAsync(Builders<BsonDocument>.Filter.In("commandId", batch.Commands.Select(c => c.Id.Value)), cancellationToken: Ct));
+        Assert.Null(await commands.FindAsync(stop.Commands[0].Id, Ct));
+    }
+
     private IMongoCollection<BsonDocument> Outbox => _database.GetCollection<BsonDocument>(MongoIndexes.Outbox);
+
+    private static StoredPlan CancelledVersion(StoredGoal goal, int version, DateTimeOffset at) => new(
+        new Plan(goal.PlanId, goal.Goal.Id, goal.Goal.OwnerId, version, PlanStatus.Cancelled, [], 0m, 0m, targetMissed: false, pricesComplete: true, at),
+        PlanReason.Cancelled,
+        40.5m,
+        goal.Goal.TargetSocPercent,
+        0);
+
+    private static CommandBatch StopFor(StoredGoal goal, StoredPlan cancelled, DateTimeOffset at)
+    {
+        var s = PlanCancellation.Stop(cancelled.Plan, at);
+        var stop = new StoredCommand(
+            Command.Create(new DeviceCommand(CommandId.Parse($"cmd_{Guid.NewGuid():N}"), goal.Goal.ChargerDeviceId, s.Type, s.IdempotencyKey), at, s.DueAt),
+            goal.Goal.OwnerId,
+            null,
+            cancelled.Plan.Id,
+            cancelled.Plan.Version);
+        return new CommandBatch([stop], [CommandSamples.Announcement(stop, createdAt: at)]);
+    }
+
+    private Task<GoalWriteOutcome> CancelAsync(StoredGoal goal, int version, StoredPlan? running, DateTimeOffset at, IReadOnlyCollection<CommandId>? expectedStarts = null) =>
+        Goals.CancelAsync(CancelledVersion(goal, version, at), goal with { CancelledAt = at, UpdatedAt = at }, running, expectedStarts ?? [], CommandBatch.None, at, Ct);
+
+    // Nothing of a refused or failed cancel is left: the goal is open, its versions and its claims are as before.
+    private async Task AssertUntouchedAsync(StoredGoal goal, PlanStatus[] versions)
+    {
+        var stored = await Goals.GetAsync(Owner, goal.Goal.Id, Ct);
+        Assert.Null(stored!.CancelledAt);
+        Assert.Equal(versions, (await Plans.ListVersionsAsync(goal.Goal.Id, Ct)).Select(v => v.Plan.Status));
+        var claims = await Claims.Find(new BsonDocument("goalId", goal.Goal.Id.Value)).ToListAsync(Ct);
+        Assert.Equal(2, claims.Count);
+        Assert.All(claims, c => Assert.Equal(goal.Goal.DepartureUtc.UtcDateTime, c["until"].ToUniversalTime()));
+    }
 
     private async Task<(StoredGoal Goal, StoredPlan Running)> ConfirmedAsync(string name)
     {

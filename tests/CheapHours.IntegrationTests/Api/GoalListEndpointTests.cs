@@ -104,6 +104,29 @@ public sealed class GoalListEndpointTests(SharedApi shared) : IClassFixture<Shar
         Assert.Equal(80, listed.GetProperty("targetSocPercent").GetInt32());
     }
 
+    // planning-api: "Listing after a cancel".
+    [Fact]
+    public async Task Cancelled_goal_is_listed_with_its_cancel_time_and_a_cancelled_plan()
+    {
+        var open = await PlanSeeds.GoalAsync(shared.Database, OwnerA, DateTimeOffset.UtcNow.AddHours(12), 1m, 2m);
+        var cancelled = await PlanSeeds.GoalAsync(shared.Database, OwnerA, DateTimeOffset.UtcNow.AddHours(12), 1m, 2m, PlanStatus.Confirmed);
+        using (var execute = shared.Api.CreateClient(ApiFactory.ExecuteKeyA))
+        using (var cancel = new HttpRequestMessage(HttpMethod.Post, new Uri($"/v1/goals/{cancelled}/cancel", UriKind.Relative)))
+        {
+            cancel.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+            using var response = await execute.SendAsync(cancel, Ct);
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        }
+
+        using var client = shared.Api.CreateClient(ApiFactory.ReadKeyA);
+        var listed = await ListAllAsync(client);
+
+        var shownCancelled = Single(listed, cancelled);
+        Assert.Equal(JsonValueKind.String, shownCancelled.GetProperty("cancelledAt").ValueKind);
+        Assert.Equal(("Cancelled", 2), (shownCancelled.GetProperty("currentPlan").GetProperty("status").GetString(), shownCancelled.GetProperty("currentPlan").GetProperty("version").GetInt32()));
+        Assert.Equal(JsonValueKind.Null, Single(listed, open).GetProperty("cancelledAt").ValueKind);
+    }
+
     private static string?[] Ids(JsonElement page) =>
         [.. page.GetProperty("data").EnumerateArray().Select(g => g.GetProperty("id").GetString())];
 

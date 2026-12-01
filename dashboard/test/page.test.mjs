@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { priceChart } from '../site/js/chart.mjs';
 import { createClient } from '../site/js/api.mjs';
-import { confirmDraft, fieldMessages, goalRequest, NEEDS_EXECUTE, planView, savingsView, TARGET_MISSED } from '../site/js/plan.mjs';
+import {
+  CANCELLED_WITH_STOP, CANCELLED_WITHOUT_STOP, cancelGoal, cancelledMessage, confirmDraft, fieldMessages, goalRequest, NEEDS_EXECUTE,
+  NEEDS_EXECUTE_CANCEL, planView, savingsView, TARGET_MISSED,
+} from '../site/js/plan.mjs';
 import { createSubmission } from '../site/js/submit.mjs';
 import { berlinDayRange } from '../site/js/time.mjs';
 import { MemoryStorage, fakeFetch, json, problem } from './fakes.mjs';
@@ -183,4 +186,83 @@ test('an expired draft passes the problem on', async () => {
   assert.equal(outcome.kind, 'problem');
   assert.equal(outcome.title, 'Plan expired');
   assert.match(outcome.detail, /expired/);
+});
+
+// web-dashboard: "Nothing to cancel" and "A goal can be cancelled from the dashboard".
+test('cancel is offered for a draft and a confirmed plan, not for a cancelled or departed goal', () => {
+  const goal = { id: 'goal_1', departureAt: '2026-11-03T06:00:00Z', cancelledAt: null };
+
+  assert.equal(planView(draft, { goal, now: evening }).canCancel, true);
+  assert.equal(planView({ ...draft, status: 'Confirmed', expiresAt: null }, { goal, now: evening }).canCancel, true);
+  assert.equal(planView({ ...draft, status: 'Expired' }, { goal, now: evening }).canCancel, true);
+  assert.equal(planView(draft, { goal: { ...goal, cancelledAt: '2026-11-02T16:00:00Z' }, now: evening }).canCancel, false);
+  assert.equal(planView(draft, { goal: { ...goal, departureAt: '2026-11-02T16:00:00Z' }, now: evening }).canCancel, false);
+  assert.equal(planView(draft, { now: evening }).canCancel, false);
+});
+
+// web-dashboard: "Cancelled goal".
+test('a cancelled goal shows when it was cancelled, in Berlin time, and no amounts, runs or slots', () => {
+  const plan = { ...draft, version: 3, status: 'Cancelled', slots: [], expectedCostEur: 0, arrivalCostEur: 0, savingsEur: 0, expiresAt: null };
+  const goal = { id: 'goal_1', departureAt: '2026-12-01T06:00:00Z', cancelledAt: '2026-11-30T20:15:00Z' };
+
+  const view = planView(plan, { goal, now: new Date('2026-11-30T21:00:00Z') });
+
+  assert.equal(view.status, 'Cancelled');
+  assert.equal(view.version, 'Version 3');
+  assert.equal(view.cancelled, 'Cancelled today, 21:15');
+  assert.deepEqual([view.amounts, view.runs, view.slots, view.notices], [[], [], [], []]);
+  assert.equal(view.summary, null);
+  assert.equal(view.canConfirm, false);
+  assert.equal(view.canCancel, false);
+});
+
+const cancelledBody = (commands) => ({
+  goal: { id: 'goal_1', departureAt: '2026-11-03T06:00:00Z', cancelledAt: '2026-11-02T17:01:00Z' },
+  plan: { ...draft, version: 2, status: 'Cancelled', slots: [], expiresAt: null },
+  commands,
+});
+
+// web-dashboard: "Cancel while charging"; the cancel sends no body.
+test('a cancel while charging returns the stop and says the charger is told to stop', async () => {
+  const fetch = fakeFetch(json(202, cancelledBody([{ id: 'cmd_stop', state: 'Pending' }])));
+
+  const outcome = await cancelGoal({ api: clientWith(fetch), submission: createSubmission(), goalId: 'goal_1' });
+
+  assert.equal(outcome.kind, 'cancelled');
+  assert.equal(outcome.plan.status, 'Cancelled');
+  assert.equal(outcome.goal.cancelledAt, '2026-11-02T17:01:00Z');
+  assert.deepEqual(outcome.commands.map((c) => c.id), ['cmd_stop']);
+  assert.equal(cancelledMessage(outcome.commands), CANCELLED_WITH_STOP);
+  assert.equal(fetch.calls[0].method, 'POST');
+  assert.equal(fetch.calls[0].url, '/v1/goals/goal_1/cancel');
+  assert.equal(fetch.calls[0].body, undefined);
+  assert.ok(fetch.calls[0].headers['Idempotency-Key']);
+});
+
+// web-dashboard: "Cancel before charging started".
+test('a cancel before charging started says nothing is sent to the charger', async () => {
+  const fetch = fakeFetch(json(202, cancelledBody([])));
+
+  const outcome = await cancelGoal({ api: clientWith(fetch), submission: createSubmission(), goalId: 'goal_1' });
+
+  assert.deepEqual(outcome.commands, []);
+  assert.equal(cancelledMessage(outcome.commands), CANCELLED_WITHOUT_STOP);
+});
+
+// web-dashboard: "Read key cancels".
+test('cancelling with a read key says an execute key is needed', async () => {
+  const fetch = fakeFetch(problem(403, 'Forbidden', 'This API key lacks the execute scope.'));
+
+  const outcome = await cancelGoal({ api: clientWith(fetch), submission: createSubmission(), goalId: 'goal_1' });
+
+  assert.deepEqual(outcome, { kind: 'needs-execute', message: NEEDS_EXECUTE_CANCEL });
+});
+
+// web-dashboard: "Goal already cancelled elsewhere".
+test('a refused cancel passes the problem on', async () => {
+  const fetch = fakeFetch(problem(409, 'Conflict', 'The goal is already cancelled.'));
+
+  const outcome = await cancelGoal({ api: clientWith(fetch), submission: createSubmission(), goalId: 'goal_1' });
+
+  assert.deepEqual(outcome, { kind: 'problem', title: 'Conflict', detail: 'The goal is already cancelled.', unreachable: false });
 });

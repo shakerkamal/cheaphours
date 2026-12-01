@@ -2,7 +2,7 @@ using MongoDB.Bson.Serialization.Attributes;
 
 namespace CheapHours.Persistence.Goals;
 
-/// <summary>A <c>goals</c> document. A goal is open while <see cref="DepartureAt"/> lies in the future.</summary>
+/// <summary>A <c>goals</c> document. A goal is open while <see cref="DepartureAt"/> lies in the future and <see cref="CancelledAt"/> is unset.</summary>
 internal sealed class GoalDocument
 {
     [BsonId]
@@ -26,6 +26,11 @@ internal sealed class GoalDocument
 
     [BsonDateTimeOptions(Kind = DateTimeKind.Utc)]
     public DateTime UpdatedAt { get; set; }
+
+    /// <summary>Gets or sets when the owner cancelled the goal; absent (read as null) while it was not cancelled.</summary>
+    [BsonDateTimeOptions(Kind = DateTimeKind.Utc)]
+    [BsonIgnoreIfNull]
+    public DateTime? CancelledAt { get; set; }
 
     public int SchemaVersion { get; set; } = 1;
 }

@@ -275,6 +275,28 @@
           "HeatPump"
         ]
       },
+      "GoalCancelledResponse": {
+        "properties": {
+          "commands": {
+            "items": {
+              "$ref": "#/components/schemas/CommandAcceptedResponse"
+            },
+            "type": "array"
+          },
+          "goal": {
+            "$ref": "#/components/schemas/GoalDto"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/PlanDto"
+          }
+        },
+        "required": [
+          "goal",
+          "plan",
+          "commands"
+        ],
+        "type": "object"
+      },
       "GoalCreatedResponse": {
         "properties": {
           "goal": {
@@ -292,6 +314,13 @@
       },
       "GoalDto": {
         "properties": {
+          "cancelledAt": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
           "chargerDeviceId": {
             "$ref": "#/components/schemas/DeviceId"
           },
@@ -315,7 +344,8 @@
           "vehicleDeviceId",
           "chargerDeviceId",
           "targetSocPercent",
-          "departureAt"
+          "departureAt",
+          "cancelledAt"
         ],
         "type": "object"
       },
@@ -326,6 +356,13 @@
       },
       "GoalSummaryDto": {
         "properties": {
+          "cancelledAt": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
           "chargerDeviceId": {
             "$ref": "#/components/schemas/DeviceId"
           },
@@ -353,6 +390,7 @@
           "chargerDeviceId",
           "targetSocPercent",
           "departureAt",
+          "cancelledAt",
           "currentPlan"
         ],
         "type": "object"
@@ -582,7 +620,8 @@
           "Draft",
           "Confirmed",
           "Superseded",
-          "Expired"
+          "Expired",
+          "Cancelled"
         ]
       },
       "PlanSummaryDto": {
@@ -1811,6 +1850,130 @@
           "Goals and plans"
         ],
         "x-required-scope": "read"
+      }
+    },
+    "/v1/goals/{id}/cancel": {
+      "post": {
+        "operationId": "CancelGoal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^goal_[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Makes the request safe to repeat for 24 hours: the same key and body returns the first response; the same key with a different body gets 409 idempotency-key-reused.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoalCancelledResponse"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "`validation`: The request is malformed."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "`unauthorized`: A valid API key is required."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "`forbidden`: The API key lacks the required scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "`not-found`: The resource does not exist."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "`conflict`: The request conflicts with the resource's current state. `idempotency-key-reused`: The Idempotency-Key was already used with a different body."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "`rate-limited`: Too many requests.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "`internal`: An unexpected error occurred."
+          }
+        },
+        "security": [
+          {
+            "ApiKey": []
+          }
+        ],
+        "summary": "Cancel a goal: end its plan and stop the charging it started.",
+        "tags": [
+          "Goals and plans"
+        ],
+        "x-required-scope": "execute"
       }
     },
     "/v1/goals/{id}/plan": {

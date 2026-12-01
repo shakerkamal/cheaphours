@@ -20,7 +20,7 @@ public sealed record Plan
     /// <param name="targetMissed">Whether the window before departure is too short to reach the target.</param>
     /// <param name="pricesComplete">Whether every chosen slot and every arrival slot had a price.</param>
     /// <param name="madeAtUtc">When this version was made (UTC).</param>
-    /// <param name="expiresAtUtc">When a draft expires (UTC), after <paramref name="madeAtUtc"/>; required for drafts, ignored otherwise.</param>
+    /// <param name="expiresAtUtc">When a draft expires (UTC), after <paramref name="madeAtUtc"/>; required for drafts, refused for a cancelled plan, ignored otherwise.</param>
     /// <exception cref="ArgumentException">A value is missing or breaks a rule above.</exception>
     public Plan(
         PlanId id,
@@ -55,6 +55,11 @@ public sealed record Plan
             {
                 throw new ArgumentException("A draft must expire after it was made.", nameof(expiresAtUtc));
             }
+        }
+
+        if (status == PlanStatus.Cancelled && (slots.Count > 0 || expiresAtUtc is not null))
+        {
+            throw new ArgumentException("A cancelled plan has no slots and no expiry.", nameof(slots));
         }
 
         for (var i = 1; i < slots.Count; i++)
@@ -120,7 +125,8 @@ public sealed record Plan
 
     /// <summary>
     /// Returns the status as shown at <paramref name="nowUtc"/>: a draft past its expiry reads as
-    /// <see cref="PlanStatus.Expired"/> without anything being written.
+    /// <see cref="PlanStatus.Expired"/> without anything being written; every other status, <see cref="PlanStatus.Cancelled"/>
+    /// included, is returned unchanged.
     /// </summary>
     /// <param name="nowUtc">The current time (UTC).</param>
     /// <returns>The effective status.</returns>

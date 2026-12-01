@@ -38,6 +38,7 @@ public sealed class GoalEndpointsTests(SharedApi shared) : IClassFixture<SharedA
         Assert.Equal($"/v1/goals/{goal.GetProperty("id").GetString()}/plan", response.Headers.Location!.OriginalString);
         Assert.Equal(vehicle.Value, goal.GetProperty("vehicleDeviceId").GetString());
         Assert.Equal(80, goal.GetProperty("targetSocPercent").GetInt32());
+        Assert.Equal(JsonValueKind.Null, goal.GetProperty("cancelledAt").ValueKind);
         Assert.Equal(1, plan.GetProperty("version").GetInt32());
         Assert.Equal("Draft", plan.GetProperty("status").GetString());
         Assert.Equal(10, plan.GetProperty("slots").GetArrayLength());
@@ -227,6 +228,26 @@ public sealed class GoalEndpointsTests(SharedApi shared) : IClassFixture<SharedA
         using var response = await PatchAsync(client, goal.Value, """{"targetSocPercent":90}""");
 
         await AssertProblemAsync(response, HttpStatusCode.Conflict, "conflict");
+    }
+
+    // planning-api: "Cancelled goal".
+    [Fact]
+    public async Task Changing_a_cancelled_goal_gets_409_and_adds_no_version()
+    {
+        var goal = await PlanSeeds.GoalAsync(shared.Database, OwnerA, Departure(), 1m, 2m);
+        using (var execute = shared.Api.CreateClient(ApiFactory.ExecuteKeyA))
+        using (var cancel = new HttpRequestMessage(HttpMethod.Post, new Uri($"/v1/goals/{goal}/cancel", UriKind.Relative)))
+        {
+            cancel.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+            using var cancelled = await execute.SendAsync(cancel, Ct);
+            Assert.Equal(HttpStatusCode.Accepted, cancelled.StatusCode);
+        }
+
+        using var client = shared.Api.CreateClient(ApiFactory.ReadKeyA);
+        using var response = await PatchAsync(client, goal.Value, """{"targetSocPercent":90}""");
+
+        await AssertProblemAsync(response, HttpStatusCode.Conflict, "conflict");
+        Assert.Equal(2, (await new CheapHours.Persistence.Plans.PlanStore(shared.Database).ListVersionsAsync(goal, Ct)).Count);
     }
 
     private static DateTimeOffset Departure() => SlotGrid.Floor(DateTimeOffset.UtcNow).AddHours(13);

@@ -74,6 +74,30 @@ public sealed class SavingsEndpointTests(SharedApi shared) : IClassFixture<Share
         Assert.True(problem.GetProperty("errors").TryGetProperty(parameter, out _), problem.ToString());
     }
 
+    // planning-api: "A cancelled session". The goals depart ahead, so the cancel can take one of them.
+    [Fact]
+    public async Task A_cancelled_session_is_not_counted()
+    {
+        var day = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero).AddDays(20);
+        await Seed(day.AddHours(6), 1.20m, 2.00m, PlanStatus.Confirmed);
+        var cancelled = await Seed(day.AddHours(18), 0.80m, 1.50m, PlanStatus.Confirmed);
+        using (var execute = shared.Api.CreateClient(ApiFactory.ExecuteKeyA))
+        using (var cancel = new HttpRequestMessage(HttpMethod.Post, new Uri($"/v1/goals/{cancelled}/cancel", UriKind.Relative)))
+        {
+            cancel.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+            using var response = await execute.SendAsync(cancel, Ct);
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        }
+
+        var from = day.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var to = day.AddDays(1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var savings = await GetAsync($"from={from}&to={to}");
+
+        Assert.Equal(1, savings.GetProperty("sessions").GetInt32());
+        Assert.Equal(1.20m, savings.GetProperty("plannedCostEur").GetDecimal());
+        Assert.Equal(0.80m, savings.GetProperty("savingsEur").GetDecimal());
+    }
+
     private Task<GoalId> Seed(DateTimeOffset departure, decimal expected, decimal arrival, PlanStatus status, bool pricesComplete = true) =>
         PlanSeeds.GoalAsync(shared.Database, OwnerA, departure, expected, arrival, status, pricesComplete, madeAt: departure.AddHours(-12));
 

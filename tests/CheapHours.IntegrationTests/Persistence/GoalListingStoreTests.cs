@@ -87,6 +87,29 @@ public sealed class GoalListingStoreTests(MongoFixture mongo) : IAsyncLifetime
         Assert.True(byGoal[changed.Goal.Id].IsChangeDraft);
     }
 
+    // planning-api: "Listing after a cancel" (the store side).
+    [Fact]
+    public async Task Cancelled_goal_is_listed_with_its_cancel_time_and_its_cancelled_version()
+    {
+        var open = await CreateAsync("1", Mine);
+        var cancelled = await CreateAsync("2", Mine);
+        var at = Now.AddMinutes(5);
+        var version = new StoredPlan(
+            new Plan(cancelled.PlanId, cancelled.Goal.Id, Mine, 2, PlanStatus.Cancelled, [], 0m, 0m, false, true, at),
+            PlanReason.Cancelled,
+            40.5m,
+            80,
+            0);
+        Assert.Equal(GoalWriteOutcome.Stored, await Goals.CancelAsync(version, cancelled with { CancelledAt = at, UpdatedAt = at }, null, [], CheapHours.Persistence.Commands.CommandBatch.None, at, Ct));
+
+        var listed = await Goals.ListAsync(Mine, null, 10, Ct);
+        var current = (await Plans.GetCurrentManyAsync(Mine, [open.Goal.Id, cancelled.Goal.Id], Ct)).ToDictionary(p => p.Plan.GoalId);
+
+        Assert.Equal([(cancelled.Goal.Id, (DateTimeOffset?)at), (open.Goal.Id, null)], listed.Select(g => (g.Goal.Id, g.CancelledAt)));
+        Assert.Equal((2, PlanStatus.Cancelled), (current[cancelled.Goal.Id].Plan.Version, current[cancelled.Goal.Id].Plan.Status));
+        Assert.Equal(PlanStatus.Draft, current[open.Goal.Id].Plan.Status);
+    }
+
     [Fact]
     public async Task Another_owners_goal_ids_read_nothing()
     {

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createClient } from '../site/js/api.mjs';
 import { collectPages } from '../site/js/paging.mjs';
+import { cancelGoal } from '../site/js/plan.mjs';
 import { followCommands } from '../site/js/poll.mjs';
 import { createSubmission } from '../site/js/submit.mjs';
 import { FakeTimers, MemoryStorage, fakeFetch, json, problem } from './fakes.mjs';
@@ -166,4 +167,45 @@ test('commands already final are not followed, and a failed read keeps the comma
   assert.deepEqual(errors, ['cmd_open']);
   assert.deepEqual(follow.open(), []);
   assert.equal(calls, 2);
+});
+
+// web-dashboard: "Retry after a network error".
+test('a cancel retried after a network failure sends the same Idempotency-Key', async () => {
+  const fetch = fakeFetch(new TypeError('Failed to fetch'), json(202, { goal: { id: 'goal_1' }, plan: { status: 'Cancelled' }, commands: [] }));
+  const client = clientWith(fetch);
+  let n = 0;
+  const submission = createSubmission({ newKey: () => `key-${++n}` });
+
+  const first = await cancelGoal({ api: client, submission, goalId: 'goal_1' });
+  const second = await cancelGoal({ api: client, submission, goalId: 'goal_1' });
+
+  assert.equal(first.kind, 'problem');
+  assert.equal(first.unreachable, true);
+  assert.equal(second.kind, 'cancelled');
+  assert.deepEqual(fetch.calls.map((c) => c.headers['Idempotency-Key']), ['key-1', 'key-1']);
+  assert.deepEqual(fetch.calls.map((c) => c.url), ['/v1/goals/goal_1/cancel', '/v1/goals/goal_1/cancel']);
+});
+
+// web-dashboard: "Stop after a cancel".
+test('the stop a cancel created is followed through Sent to Confirmed and then left alone', async () => {
+  const timers = new FakeTimers();
+  const states = ['Sent', 'Confirmed'];
+  const shown = [];
+  let requests = 0;
+  followCommands({
+    commands: [{ id: 'cmd_stop', state: 'Pending' }],
+    fetchCommand: async (id) => {
+      requests++;
+      return { id, type: 'StopCharging', state: states.shift() };
+    },
+    onUpdate: (c) => shown.push(c.state),
+    timers,
+    now: () => timers.now,
+  });
+
+  await timers.advance(10 * 60_000);
+
+  assert.deepEqual(shown, ['Sent', 'Confirmed']);
+  assert.equal(requests, 2);
+  assert.equal(timers.pending, 0);
 });

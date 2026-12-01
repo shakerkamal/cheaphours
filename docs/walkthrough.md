@@ -189,6 +189,31 @@ the gateway never starts a second session for a wallbox that is charging. The pi
 dead-lettered after reconciling; plans never use power limits. [`reliability.md`](reliability.md) maps every failure
 case to the test that proves it.
 
+## Cancel the goal
+
+Cancelling a goal (an `execute` key again) ends its plan at once. The answer is `202` with the goal, now showing
+`cancelledAt`, the plan's new version with status `Cancelled` and no slots, and the commands the cancel created. The
+plan's unsent starts and stops become `Cancelled`, with a reason naming the new version. When a start may already have
+reached the wallbox, the cancel adds one `StopCharging`, due at once; otherwise `commands` is empty. The car and the
+wallbox are free for a new goal straight away, and new prices or a drifting charge never re-plan a cancelled goal.
+
+```sh
+curl -s -X POST http://localhost:5080/v1/goals/<goal id>/cancel -H "X-Api-Key: $k" -H "Idempotency-Key: demo-cancel-1"
+curl -s -H "X-Api-Key: $k" http://localhost:5080/v1/commands/<stop id>
+curl -s -H "X-Api-Key: $k" http://localhost:5080/v1/goals/<goal id>/plan
+```
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:5080/v1/goals/<goal id>/cancel -Headers @{ 'X-Api-Key' = $k; 'Idempotency-Key' = 'demo-cancel-1' }
+Invoke-RestMethod http://localhost:5080/v1/commands/<stop id> -Headers @{ 'X-Api-Key' = $k }
+Invoke-RestMethod http://localhost:5080/v1/goals/<goal id>/plan -Headers @{ 'X-Api-Key' = $k }
+```
+
+The stop goes from `Pending` to `Confirmed` within seconds: the gateway sends `RemoteStopTransaction` to a wallbox
+that is charging and confirms it when the wallbox reports the stop, and answers a wallbox that is idle with
+`already-in-effect`, without a call. Its history shows each step. Repeating the cancel with the same `Idempotency-Key`
+returns the same answer; a new key gets `409`, because the goal is already cancelled, and so does a `PATCH`.
+
 ## Observe a command
 
 The stack's Aspire dashboard (<http://localhost:18888>) shows the traces, metrics and logs the roles export. The roles
@@ -214,7 +239,7 @@ page and the API share one origin. Enter the demo key: it stays in that browser 
 `X-Api-Key` header. The page shows the devices, today's and tomorrow's prices (Berlin days), the goals with a form to
 set one, a goal's plan on the prices, and the savings of the last 30 days.
 
-Everything but confirming works with a `read` key. To see that, add a `read`-only key for the demo owner. The API
+Everything but confirming a plan and cancelling a goal works with a `read` key. To see that, add a `read`-only key for the demo owner. The API
 looks keys up in MongoDB by their SHA-256, so a key added there works at once:
 
 ```sh
@@ -228,8 +253,11 @@ $h = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encod
 docker compose exec mongo mongosh cheaphours --quiet --eval "db.apiKeys.insertOne({ _id: '$h', name: 'demo-read', ownerId: 'own_demo', scopes: ['read'], createdAt: new Date(), updatedAt: new Date(), schemaVersion: 1 })"
 ```
 
-With the `read` key, confirming a draft says an `execute` key is needed and the plan stays a draft. "Forget key"
-removes it; with the demo key, confirming lists the new commands and follows each one until it is final. With the API
+With the `read` key, confirming a draft says an `execute` key is needed and the plan stays a draft, and so does
+"Cancel goal". "Forget key" removes it; with the demo key, confirming lists the new commands and follows each one until
+it is final. "Cancel goal" in the plan section does what [Cancel the goal](#cancel-the-goal) does: it asks first ("Keep
+goal" sends nothing), then shows the `Cancelled` plan, says whether the wallbox is told to stop, and follows that stop
+until it is final. With the API
 stopped (`docker compose stop api`, or its terminal), each section says the API is unreachable.
 
 ## Re-link the car-cloud account

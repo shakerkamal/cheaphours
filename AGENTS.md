@@ -22,9 +22,11 @@ page is binding.
 
 ## Status
 
-**Next:** two changes are applied and their gates are green; waiting for the user's review:
-- the one-command demo and README rewrite (`add-one-command-demo`);
-- the command monitor reporting only stored transitions (`fix-monitor-lost-write-reporting`).
+**Next:** cancelling a goal (`POST /v1/goals/{id}/cancel` and a "Cancel goal" button in the owner dashboard,
+`add-goal-cancel`) is applied, its gate is green and it was checked against the running stack (the documented cancel stopped
+the simulated charger within two seconds; the dashboard's cancel, keep and read-key message work); waiting for the
+user's review, then a pull request and the archive. The CheapHours Assistant's
+`cancel_charging` tool needs it.
 
 ### Done
 
@@ -38,8 +40,8 @@ page is binding.
   `DeviceEvent` (including `Discovered`, which carries the type and the attributes the type requires),
   `CommandState`, `Goal`, `Plan` and `PlanSlot` on the 15-minute grid.
   - `Plan` also carries target-missed, prices-complete and when it was made; a draft must expire after
-    it was made, and `StatusAsOf(now)` shows a draft past its expiry as `Expired`. `PlanReason`
-    (`Created`, `GoalChanged`, `PricesPublished`, `ChargeDrift`).
+    it was made, and `StatusAsOf(now)` shows a draft past its expiry as `Expired`. A `Cancelled` plan has no
+    slots and no expiry. `PlanReason` (`Created`, `GoalChanged`, `PricesPublished`, `ChargeDrift`, `Cancelled`).
   - `PriceSlot`: one zone's price for one 15-minute UTC slot, negative prices allowed.
   - One device model: `Device` carries its last known `DeviceState` (status, last seen, report interval,
     hardware, last reading) and `StatusAsOf(now)` shows a device silent for more than three report
@@ -130,11 +132,13 @@ page is binding.
     location or `DataProtection:KeysPath`.
 - **Message contracts:** `Message` envelope (id, time, type, schema version, `traceparent`), seven
   messages, shared JSON options, per-replica gateway routing key `gateway.{replicaId}.commands`.
-- **Public API contract:** the twelve `/v1` endpoints behind API-key auth (they answer 501 until
+- **Public API contract:** the thirteen `/v1` endpoints behind API-key auth (they answer 501 until
   implemented), Problem Details from `ErrorCatalogue`, the OpenAPI snapshot `docs/api/openapi.v1.json`
   with a drift test, Scalar UI in Development. `PATCH /v1/goals/{id}` (scope `read`) changes a goal's
   target or departure; `PlanDto` carries `pricesComplete`; `GET /v1/goals` (scope `read`) lists goals with
-  `GoalSummaryDto` and `PlanSummaryDto`.
+  `GoalSummaryDto` and `PlanSummaryDto`; `POST /v1/goals/{id}/cancel` (scope `execute`) answers
+  `GoalCancelledResponse`, `GoalDto` and `GoalSummaryDto` carry a nullable `cancelledAt`, and `PlanStatus` has
+  `Cancelled` (additions only; the README says clients must accept new enum members).
 - **Command lifecycle (Core, no I/O):** `Command` with a fixed transition table and history,
   deterministic planned-command keys, retry policy with jittered backoff and `Retry-After`, reconcile
   decision (confirm, resend or fail) against the device's last observation. Property tests (FsCheck)
@@ -276,7 +280,8 @@ page is binding.
     nullable ones (`lastSeenAt`, `expiresAt`) allow null.
 - **Persistence:** `chargePoints`, `devices` (with `removedAt`), `connections`, `telemetry`, `inbox`,
   `apiKeys`, `providerAccounts` (encrypted tokens with a version, reconnect mark, poll schedule; one
-  account per owner and provider), `locks`, `prices`, `priceDays`, `goals`, `goalClaims`, `plans` and
+  account per owner and provider), `locks`, `prices`, `priceDays`, `goals` (with `cancelledAt`; a missing field
+  reads as not cancelled), `goalClaims`, `plans` and
   `idempotencyKeys` (24-hour TTL); the owner-scoped device reader and the telemetry bucket reader; index
   creation; camelCase and enum-name conventions; `schemaVersion` on every document.
   - `commands`: rebuilt through `Command.Restore` (a stored state that disagrees with the history throws);
@@ -341,6 +346,18 @@ page is binding.
     stored values, and writes a new confirmed version that reschedules the commands: no start for a run
     that carries on the charging under way (judged from all the plan's commands), otherwise a stop at the end
     of the current slot; a change draft above it is superseded.
+  - `CancelAsync` (charging-goals): 404, then 409 for a goal already cancelled or past its departure. One
+    transaction (`IGoalStore.CancelAsync`) stores version n+1 `Cancelled` (no slots, zero costs, reason `Cancelled`)
+    and supersedes every draft or confirmed version below, sets `goals.cancelledAt`, ends both claims at the cancel
+    time (a new goal for the same devices works at once), cancels the running version's unsent commands with the
+    reason `Cancelled by {planId}:v{n+1}`, and stores the stop with its outbox entry. The stop is one
+    `StopCharging` due at once, keyed on the cancelled version and the current slot (`PlanCancellation` in
+    Planning), when a start the cancel cannot withdraw (sent, reconciling, claimed, even rejected) has no confirmed
+    stop after it; it carries the request's `traceparent`. The cancel's times are whole milliseconds, as stored. The transaction refuses a plan that moved on (a version
+    above, the running version superseded, a draft confirmed meanwhile, or an expected start claimed by a
+    dispatcher); the service reads again once, then answers 409. Cancelled goals are left out of `ListOpenAsync`
+    and the savings listing, `ChangeAsync` answers 409, and `ReplanAsync` skips a goal whose current version is
+    `Cancelled`, so a re-plan that listed the goal before the cancel adds nothing.
 - **Re-planning (worker):** the `worker.planner` queue (bound to `PricesPublished`, with delay and
   dead-letter queues) re-plans every open goal whose window reaches the published day; a repeated message
   adds nothing and a database outage pauses the consumer. `DriftCheckService` (every 5 minutes, `plan-drift`
@@ -350,8 +367,12 @@ page is binding.
   - `GET /v1/prices` (zone must be `DE-LU`, the range widened to the 15-minute grid, at most 31 days,
     cursor paging) and `GET /v1/savings` (goals departing in the range whose latest confirmed version had
     complete prices; zeros until plans can be confirmed).
+  - `POST /v1/goals/{id}/cancel` (scope `execute`, `.Idempotent()`, no body): `202` with `Location:
+    /v1/goals/{id}/plan`, the goal with `cancelledAt`, the `Cancelled` plan version and the commands (one `Pending`
+    stop or none); `404` for another owner's or a missing goal; `409 conflict` for a cancelled or departed goal or a
+    plan that kept moving. Savings leave cancelled goals out; confirming a cancelled goal's plan gets `409`.
   - `POST /v1/goals` (`201` with `Location: /v1/goals/{id}/plan`, the goal and its draft), `PATCH
-    /v1/goals/{id}` (a new draft version; `409` for a confirmed plan or a past departure) and `GET
+    /v1/goals/{id}` (a new draft version; `409` for a past departure or a cancelled goal) and `GET
     /v1/goals/{id}/plan` (a draft past its expiry shows `Expired`). Costs are shown to the cent, half away
     from zero, and savings are the difference of the rounded costs. Another owner's goal or device gets
     the same `404` as a missing one.
@@ -371,12 +392,18 @@ page is binding.
     goal's plan on the period's prices with the three amounts, notices and a draft's expiry, confirming a draft
     and following its commands until final, and 30-day savings. Each section shows its own problem or "API
     unreachable".
+  - "Cancel goal" in the plan section for a goal that is not cancelled and departs ahead (draft or confirmed): an
+    in-page question ("Yes, cancel goal" / "Keep goal"; nothing is sent before yes), then `cancelGoal` with its own
+    submission, the `Cancelled` plan with when it was cancelled (no amounts, runs, slots or chart), whether the
+    charger is told to stop, the stop followed like a confirmation's commands (`showCommands`), and goals and
+    savings reloaded. A `Cancelled` badge in muted colours, a `danger` button style.
   - Readable for the owner: devices by name ("Charger", "Vehicle 2") with their facts ("11.0 kW max · via OCPP"),
     ids only in hover titles; prices in ct/kWh; times as "Today, 07:00" / "Tomorrow, 07:00"; a plan as charging
     runs with their duration, its chart from now to departure so the skipped dearer slots show; commands by what
     they do; no power shown for an offline device.
   - The key lives in session storage only and travels only in `X-Api-Key`; a 401 drops it and asks again;
-    "forget key" removes it. A read key does everything but confirm, which says an execute key is needed.
+    "forget key" removes it. A read key does everything but confirm a plan or cancel a goal, which say an execute
+    key is needed.
   - Modules: `api.mjs` (the only `fetch`), `time.mjs` (Berlin display and Berlin→UTC without a library;
     skipped spring hour moves forward, repeated autumn hour takes the first instant), `format.mjs`,
     `paging.mjs`, `poll.mjs` (2 s for a minute, then 30 s, only while visible), `submit.mjs` (one
@@ -479,7 +506,7 @@ page is binding.
     `README.md`, `AGENTS.md` or `docs/**/*.md`, and on a diagram source without both of its images.
   - `LICENSE` is MIT; the OCPP schemas (CC BY-ND 4.0) and the Energy-Charts fixtures (CC BY 4.0) keep their own
     licences.
-- **Tests:** 1802 green and 31 skipped by design (contract rules that do not fit a provider), plus 51 Node
+- **Tests:** 1857 green and 31 skipped by design (contract rules that do not fit a provider), plus 59 Node
   tests for the dashboard (`node --test "dashboard/test/*.test.mjs"`): unit,
   property, architecture, API contract, provider contract, and integration tests against a
   real MongoDB and RabbitMQ in Testcontainers, with a real gateway on Kestrel, a real worker host and
@@ -623,6 +650,8 @@ dotnet test --project tests/CheapHours.ArchitectureTests --filter-class "*Workfl
 dotnet test --project tests/CheapHours.ApiTests --filter-class "*DashboardContractTests"   # every dashboard call is in docs/api/openapi.v1.json
 dotnet test --project tests/CheapHours.IntegrationTests --filter-class "*CommandFaultTests"   # the command-dispatch gate: worker, broker and charger killed mid-command
 curl -s -X POST -H "X-Api-Key: <execute key>" -H "Idempotency-Key: $(uuidgen)" http://localhost:5080/v1/plans/<planId>/confirm   # confirm a draft; follow each command at /v1/commands/{id}
+curl -s -X POST -H "X-Api-Key: <execute key>" -H "Idempotency-Key: $(uuidgen)" http://localhost:5080/v1/goals/<goalId>/cancel   # cancel a goal: Cancelled plan, unsent commands cancelled, a stop when charging may be under way
+dotnet test --project tests/CheapHours.IntegrationTests --filter-class "*GoalCancellationTests"   # the cancel's stop and its races (a claim or a re-plan between read and write)
 dotnet run --project simulators/CheapHours.Simulators.CarCloud -- --Simulator:ClientSecret=<s> --Simulator:Accounts:0:RefreshToken=<t> --Admin:Enabled=true   # simulator without Docker
 dotnet run --project simulators/CheapHours.Simulators.HeatPumpCloud -- --Simulator:CallbackUrl=http://localhost:5081/webhooks/heatpumpcloud/acct_demo --Simulator:SigningSecret=<s> --Admin:Enabled=true   # heat-pump simulator without Docker
 curl -s -X POST http://localhost:5091/admin/heat-pumps/hp_1/redeliver   # resend the last event unchanged (adds no reading)

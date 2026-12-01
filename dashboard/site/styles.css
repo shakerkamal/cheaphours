@@ -175,6 +175,13 @@ button.secondary {
   color: var(--accent);
 }
 
+/* Cancelling a goal stops a charger; it looks different from confirming. */
+button.danger {
+  border-color: var(--problem-text);
+  background: var(--problem-text);
+  color: var(--card);
+}
+
 button:disabled {
   opacity: 0.6;
   cursor: wait;
@@ -284,6 +291,11 @@ th.number {
 .badge.available {
   border-color: var(--ok-text);
   color: var(--ok-text);
+}
+
+.badge.cancelled {
+  border-color: var(--muted);
+  color: var(--muted);
 }
 
 .badge.expired,
@@ -435,6 +447,11 @@ details summary {
   gap: 8px;
   align-items: center;
   margin: 12px 0;
+}
+
+.actions .question {
+  flex-basis: 100%;
+  font-weight: 600;
 }
 
 .foot {

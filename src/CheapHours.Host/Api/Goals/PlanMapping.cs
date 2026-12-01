@@ -17,7 +17,7 @@ internal static class PlanMapping
     public static decimal Cents(decimal eur) => Math.Round(eur, 2, MidpointRounding.AwayFromZero);
 
     public static GoalDto ToDto(StoredGoal goal) => new(
-        goal.Goal.Id, goal.Goal.VehicleDeviceId, goal.Goal.ChargerDeviceId, goal.Goal.TargetSocPercent, goal.Goal.DepartureUtc);
+        goal.Goal.Id, goal.Goal.VehicleDeviceId, goal.Goal.ChargerDeviceId, goal.Goal.TargetSocPercent, goal.Goal.DepartureUtc, goal.CancelledAt);
 
     public static GoalSummaryDto ToSummary(StoredGoal goal, StoredPlan current, DateTimeOffset now)
     {
@@ -28,6 +28,7 @@ internal static class PlanMapping
             goal.Goal.ChargerDeviceId,
             goal.Goal.TargetSocPercent,
             goal.Goal.DepartureUtc,
+            goal.CancelledAt,
             new PlanSummaryDto(plan.Id, plan.Version, plan.Status, plan.ExpiresAt));
     }
 
