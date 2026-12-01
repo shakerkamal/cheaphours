@@ -6,9 +6,37 @@ import { berlinLocalToUtcIso, formatDuration, formatTime, formatWhen } from './t
 export const TARGET_MISSED = 'The target cannot be reached before departure: even charging in every slot left falls short.';
 export const PRICES_INCOMPLETE = 'Some slots have no published price yet; the costs leave them out.';
 export const NEEDS_EXECUTE = 'Confirming a plan needs an API key with the execute scope. This key can only read; the plan stays a draft.';
+export const NEEDS_EXECUTE_CANCEL = 'Cancelling a goal needs an API key with the execute scope. This key can only read; the goal stays as it is.';
+export const CANCEL_QUESTION = 'Stop charging and cancel this goal? The car and the charger become free for a new goal.';
+export const CANCELLED_WITH_STOP = 'Goal cancelled. The charger is told to stop now.';
+export const CANCELLED_WITHOUT_STOP = 'Goal cancelled. No charging had started, so nothing is sent to the charger.';
 
-/** The plan section's content for a plan from GET /v1/goals/{id}/plan or a confirmation. */
-export function planView(plan, { now = new Date() } = {}) {
+/**
+ * The plan section's content for a plan from GET /v1/goals/{id}/plan, a confirmation or a cancel. With the goal, it
+ * also says whether the goal can be cancelled: not cancelled yet and departing ahead, whatever the plan's status.
+ * A cancelled goal's plan shows when it was cancelled and no amounts, runs or slots: its zero costs would read as a
+ * plan that charges for free.
+ */
+export function planView(plan, { goal = null, now = new Date() } = {}) {
+  const cancelledAt = goal?.cancelledAt ?? null;
+  if (plan.status === 'Cancelled' || cancelledAt) {
+    return {
+      heading: 'Charging plan',
+      version: `Version ${plan.version}`,
+      status: label(plan.status),
+      canConfirm: false,
+      canCancel: false,
+      cancelled: cancelledAt ? `Cancelled ${formatWhen(cancelledAt, { now, midSentence: true })}` : 'Cancelled',
+      expires: null,
+      summary: null,
+      runs: [],
+      amounts: [],
+      notices: [],
+      proposals: [],
+      slots: [],
+    };
+  }
+
   const notices = [];
   if (plan.targetMissed) {
     notices.push(TARGET_MISSED);
@@ -34,6 +62,8 @@ export function planView(plan, { now = new Date() } = {}) {
     version: `Version ${plan.version}`,
     status: label(plan.status),
     canConfirm: isDraft,
+    canCancel: Boolean(goal?.departureAt) && new Date(goal.departureAt).getTime() > new Date(now).getTime(),
+    cancelled: null,
     expires: (isDraft || plan.status === 'Expired') && plan.expiresAt
       ? `${isDraft ? 'Expires' : 'Expired'} ${formatWhen(plan.expiresAt, { now, midSentence: true })}`
       : null,
@@ -133,4 +163,27 @@ export async function confirmDraft({ api, submission, planId }) {
     }
     return { kind: 'problem', title: error?.title ?? 'Request failed', detail: error?.detail ?? null, unreachable: Boolean(error?.unreachable) };
   }
+}
+
+/**
+ * Cancels a goal, with no body. A 403 says an execute key is needed; any other problem is passed on as it came.
+ * The submission is keyed on the goal, so a retry after no response sends the same Idempotency-Key.
+ * @returns {Promise<{ kind: 'cancelled', goal: object, plan: object, commands: object[] } | { kind: 'needs-execute', message: string } | { kind: 'problem', title: string, detail: string | null, unreachable: boolean }>}
+ */
+export async function cancelGoal({ api, submission, goalId }) {
+  try {
+    const result = await submission.run({ goalId }, (idempotencyKey) =>
+      api.request('POST', `/v1/goals/${encodeURIComponent(goalId)}/cancel`, { idempotencyKey }));
+    return { kind: 'cancelled', goal: result.goal, plan: result.plan, commands: result.commands ?? [] };
+  } catch (error) {
+    if (error?.status === 403) {
+      return { kind: 'needs-execute', message: NEEDS_EXECUTE_CANCEL };
+    }
+    return { kind: 'problem', title: error?.title ?? 'Request failed', detail: error?.detail ?? null, unreachable: Boolean(error?.unreachable) };
+  }
+}
+
+/** What the plan section says after a cancel: whether the charger is told to stop. */
+export function cancelledMessage(commands) {
+  return commands.length > 0 ? CANCELLED_WITH_STOP : CANCELLED_WITHOUT_STOP;
 }

@@ -18,7 +18,7 @@ public sealed partial class OpenApiTests(ApiFactory factory) : IClassFixture<Api
     }
 
     [Fact]
-    public async Task Document_lists_exactly_the_twelve_v1_operations_with_their_scopes()
+    public async Task Document_lists_exactly_the_thirteen_v1_operations_with_their_scopes()
     {
         var doc = await GetDocumentAsync();
 
@@ -37,6 +37,7 @@ public sealed partial class OpenApiTests(ApiFactory factory) : IClassFixture<Api
             "PATCH /v1/goals/{id} read",
             "POST /v1/devices/{id}/commands execute",
             "POST /v1/goals read",
+            "POST /v1/goals/{id}/cancel execute",
             "POST /v1/plans/{id}/confirm execute",
         ], operations.Order(StringComparer.Ordinal));
     }

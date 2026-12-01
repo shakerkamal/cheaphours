@@ -98,6 +98,28 @@ public sealed class PlannerConsumerTests(MongoFixture mongo, RabbitMqFixture rab
         Assert.Equal(2, (await Plans.ListVersionsAsync(goal.Goal.Goal.Id, Ct)).Count);
     }
 
+    // charging-goals: "Prices published after a cancel".
+    [Fact]
+    public async Task Prices_published_after_a_cancel_add_no_version_and_no_command()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await GoalSeeds.PricesAsync(_database, now, now.AddHours(4), 300m);
+        var goal = await CreateGoalAsync("a", now.AddHours(13));
+        await GoalSeeds.ConfirmAsync(_database, goal.Plan.VersionId, now);
+        Assert.IsType<CancelOutcome.Cancelled>(await Planning.CancelAsync(Owner, goal.Goal.Goal.Id, Ct));
+
+        await GoalSeeds.PricesAsync(_database, now.AddHours(4), now.AddHours(13), 80m);
+        await PublishAsync(BerlinTime.DayOf(now));
+        await WorkerHost.EventuallyAsync(
+            () => Task.FromResult(_logs.Lines.Count(l => l.Contains("open goals checked", StringComparison.Ordinal))),
+            handled => handled >= 1,
+            TimeSpan.FromSeconds(15));
+
+        var versions = await Plans.ListVersionsAsync(goal.Goal.Goal.Id, Ct);
+        Assert.Equal([PlanStatus.Superseded, PlanStatus.Cancelled], versions.Select(v => v.Plan.Status));
+        Assert.Empty(await new CommandStore(_database).ListForPlanAsync(goal.Plan.Plan.Id, Ct));
+    }
+
     [Fact]
     public async Task A_database_outage_pauses_the_planner_without_spending_retries()
     {

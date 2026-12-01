@@ -11,7 +11,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace CheapHours.Host.Api.Goals;
 
 /// <summary>
-/// Handlers for setting, changing and reading a charging goal (planning-api spec). The body is checked here;
+/// Handlers for setting, changing, reading and cancelling a charging goal (planning-api spec). The body is checked here;
 /// everything that needs the devices, the goal or the plan is decided by <see cref="GoalPlanningService"/>,
 /// whose outcome maps to exactly one status code.
 /// </summary>
@@ -208,6 +208,39 @@ internal static class GoalEndpoints
             ConfirmOutcome.Expired => ErrorCatalogue.PlanExpired.ToResult("The draft expired; change the goal or wait for new prices to get a new draft."),
             ConfirmOutcome.Conflict conflict => ErrorCatalogue.Conflict.ToResult(conflict.Detail),
             _ => throw new InvalidOperationException("Unknown confirm outcome."),
+        };
+    }
+
+    /// <summary><c>POST /v1/goals/{id}/cancel</c>: cancels an open goal, ends its plan and stops the charging it started.</summary>
+    /// <param name="id">The goal.</param>
+    /// <param name="idempotencyKey">The <c>Idempotency-Key</c> header; the idempotency middleware handles it.</param>
+    /// <param name="request">The HTTP request, for its trace context.</param>
+    /// <param name="user">The authenticated key.</param>
+    /// <param name="planning">The goal planning service.</param>
+    /// <param name="time">The clock.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>202 with the goal, its cancelled plan and the stop if any, or 404, 409.</returns>
+    public static async Task<IResult> CancelAsync(
+        GoalId id,
+        [FromHeader(Name = V1Endpoints.IdempotencyKeyHeader)] string? idempotencyKey,
+        HttpRequest request,
+        ClaimsPrincipal user,
+        GoalPlanningService planning,
+        TimeProvider time,
+        CancellationToken cancellationToken)
+    {
+        var traceparent = Commands.CommandEndpoints.Traceparent(request);
+        return await planning.CancelAsync(DeviceEndpoints.Owner(user), id, cancellationToken, traceparent).ConfigureAwait(false) switch
+        {
+            CancelOutcome.Cancelled cancelled => TypedResults.Accepted(
+                $"/v1/goals/{cancelled.Goal.Goal.Id}/plan",
+                new GoalCancelledResponse(
+                    PlanMapping.ToDto(cancelled.Goal),
+                    PlanMapping.ToDto(cancelled.Plan, time.GetUtcNow()),
+                    [.. cancelled.Commands.Select(c => new CommandAcceptedResponse(c.Id, c.Command.State))])),
+            CancelOutcome.NotFound => GoalNotFound(),
+            CancelOutcome.Conflict conflict => ErrorCatalogue.Conflict.ToResult(conflict.Detail),
+            _ => throw new InvalidOperationException("Unknown cancel outcome."),
         };
     }
 

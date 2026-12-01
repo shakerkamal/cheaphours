@@ -13,7 +13,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace CheapHours.Host.Api;
 
 /// <summary>
-/// The twelve <c>/v1</c> endpoints. Their contract (paths, scopes, parameters, response types) is fixed here, and
+/// The thirteen <c>/v1</c> endpoints. Their contract (paths, scopes, parameters, response types) is fixed here, and
 /// each points at its handler.
 /// </summary>
 internal static class V1Endpoints
@@ -57,6 +57,10 @@ internal static class V1Endpoints
             .ProducesProblem(StatusCodes.Status409Conflict).ProducesProblem(StatusCodes.Status422UnprocessableEntity);
         goals.MapGet("/{id}/plan", GoalEndpoints.GetPlanAsync).WithName("GetGoalPlan").WithSummary("The goal's current plan with cost and savings.")
             .RequireAuthorization(ApiScopes.ReadPolicy).Produces<PlanDto>().ProducesProblem(StatusCodes.Status400BadRequest).ProducesProblem(StatusCodes.Status404NotFound);
+        goals.MapPost("/{id}/cancel", GoalEndpoints.CancelAsync).Idempotent().WithName("CancelGoal").WithSummary("Cancel a goal: end its plan and stop the charging it started.")
+            .RequireAuthorization(ApiScopes.ExecutePolicy).Produces<GoalCancelledResponse>(StatusCodes.Status202Accepted)
+            .ProducesProblem(StatusCodes.Status400BadRequest).ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
 
         v1.MapPost("/plans/{id}/confirm", GoalEndpoints.ConfirmAsync).Idempotent().WithTags("Goals and plans").WithName("ConfirmPlan").WithSummary("Turn a draft plan into commands.")
             .RequireAuthorization(ApiScopes.ExecutePolicy).Produces<PlanConfirmedResponse>(StatusCodes.Status202Accepted)

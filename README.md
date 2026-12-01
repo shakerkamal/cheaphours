@@ -186,7 +186,8 @@ changes a device confirmed by the user. [AGENTS.md](AGENTS.md) tracks what is bu
 - [Walkthrough](docs/walkthrough.md): a guided tour of the running system
 - [Decision records](docs/adr/README.md): why it is built this way, and what was rejected
 - [Reliability catalogue](docs/reliability.md): every failure case and the test that proves it
-- [OpenAPI contract](docs/api/openapi.v1.json): the committed `/v1` contract
+- [OpenAPI contract](docs/api/openapi.v1.json): the committed `/v1` contract. It only grows by additions, which can
+  include new enum members (such as the plan status `Cancelled`), so clients should accept enum names they do not know
 - [AGENTS.md](AGENTS.md): how AI coding agents (Claude Code) work in this repository, its conventions and boundaries
 
 ## Licence and data

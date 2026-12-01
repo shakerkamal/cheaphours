@@ -120,6 +120,73 @@ internal sealed partial class GoalPlanningService(
         return new ConfirmOutcome.Confirmed(changed ?? goal, confirmed!, batch.Commands);
     }
 
+    /// <summary>
+    /// Cancels one of <paramref name="ownerId"/>'s open goals (charging-goals spec): a new <c>Cancelled</c> plan version
+    /// ends the plan, the running version's unsent commands are withdrawn, the vehicle and the charger are freed, and
+    /// one stop due now is sent when charging may be under way, all in one transaction. A plan that moved on between
+    /// the read and the write is read again once; a second move is a conflict.
+    /// </summary>
+    /// <param name="ownerId">The owner of the calling key (D3).</param>
+    /// <param name="goalId">The goal.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <param name="traceparent">The trace context of the request; the current activity's when omitted.</param>
+    /// <returns>The cancelled goal, its <c>Cancelled</c> version and the stop if any, or why not.</returns>
+    public async Task<CancelOutcome> CancelAsync(OwnerId ownerId, GoalId goalId, CancellationToken cancellationToken, string? traceparent = null)
+    {
+        traceparent ??= Activity.Current?.Id;
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            // MongoDB keeps milliseconds; whole ones make the answer show the times a later read shows.
+            var clock = time.GetUtcNow();
+            var now = clock.AddTicks(-(clock.Ticks % TimeSpan.TicksPerMillisecond));
+            if (await goals.GetAsync(ownerId, goalId, cancellationToken).ConfigureAwait(false) is not { } goal)
+            {
+                return new CancelOutcome.NotFound();
+            }
+
+            if (goal.CancelledAt is not null)
+            {
+                return new CancelOutcome.Conflict("The goal is already cancelled.");
+            }
+
+            if (!goal.IsOpenAt(now))
+            {
+                return new CancelOutcome.Conflict("The goal's departure has passed, so it can no longer be cancelled.");
+            }
+
+            var current = await plans.GetCurrentAsync(goalId, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Goal {goalId} has no plan.");
+            var running = await plans.GetRunningAsync(goalId, cancellationToken).ConfigureAwait(false);
+
+            // All versions' commands: a re-plan that continued a run made no start of its own. The transaction will
+            // withdraw the running version's unsent ones, by the same rule as here.
+            var planCommands = await commands.ListForPlanAsync(goal.PlanId, cancellationToken).ConfigureAwait(false);
+            var withdrawn = running is null
+                ? []
+                : planCommands.Where(c => c.PlanVersion == running.Plan.Version && c.IsUnsentAt(now)).ToList();
+            var basis = running ?? current;
+            var cancelled = new StoredPlan(
+                new Plan(goal.PlanId, goal.Goal.Id, goal.Goal.OwnerId, current.Plan.Version + 1, PlanStatus.Cancelled, [], 0m, 0m, targetMissed: false, pricesComplete: true, now),
+                PlanReason.Cancelled,
+                basis.StartSocPercent,
+                basis.TargetSocPercent,
+                EnergyNeededWh: 0);
+            var stop = PlanCancellation.MayBeCharging(planCommands.Select(c => c.Command), withdrawn.Select(c => c.Id).ToHashSet())
+                ? StopBatch(goal, cancelled, now, traceparent)
+                : CommandBatch.None;
+            var cancelledGoal = goal with { CancelledAt = now, UpdatedAt = now };
+            var expectedStarts = withdrawn.Where(c => c.Command.Request.Type == CommandType.StartCharging).Select(c => c.Id).ToArray();
+
+            if (await goals.CancelAsync(cancelled, cancelledGoal, running, expectedStarts, stop, now, cancellationToken).ConfigureAwait(false) == GoalWriteOutcome.Stored)
+            {
+                LogCancelled(goalId.Value, cancelled.Plan.Version, stop.Commands.Count);
+                return new CancelOutcome.Cancelled(cancelledGoal, cancelled, stop.Commands);
+            }
+        }
+
+        return new CancelOutcome.Conflict("The plan changed while it was being cancelled; try again.");
+    }
+
     /// <summary>Changes an open goal's target or departure and re-plans it as a new draft.</summary>
     /// <param name="ownerId">The owner of the calling key (D3).</param>
     /// <param name="goalId">The goal.</param>
@@ -135,6 +202,11 @@ internal sealed partial class GoalPlanningService(
             if (await goals.GetAsync(ownerId, goalId, cancellationToken).ConfigureAwait(false) is not { } stored)
             {
                 return new GoalOutcome.NotFound();
+            }
+
+            if (stored.CancelledAt is not null)
+            {
+                return new GoalOutcome.Conflict("The goal was cancelled, so it can no longer be changed. Create a new goal instead.");
             }
 
             if (!stored.IsOpenAt(now))
@@ -235,6 +307,12 @@ internal sealed partial class GoalPlanningService(
             if (await plans.GetCurrentAsync(goal.Goal.Id, cancellationToken).ConfigureAwait(false) is not { } current)
             {
                 return Skip(goal, "the goal has no plan");
+            }
+
+            // The goal may have been cancelled after the caller read it; nothing goes above a cancelled version.
+            if (current.Plan.Status == PlanStatus.Cancelled)
+            {
+                return new ReplanOutcome.Skipped("the goal was cancelled");
             }
 
             // A running confirmed version is the base, whatever change draft waits above it.
@@ -453,6 +531,19 @@ internal sealed partial class GoalPlanningService(
         return new CommandBatch(created, [.. created.Select(c => CommandOutbox.Announce(c, now))]);
     }
 
+    // The cancel's stop for the goal's charger (D2), due now, with its outbox entry and the request's trace context.
+    private CommandBatch StopBatch(StoredGoal goal, StoredPlan cancelled, DateTimeOffset now, string? traceparent)
+    {
+        var s = PlanCancellation.Stop(cancelled.Plan, now);
+        var stop = new StoredCommand(
+            Command.Create(new DeviceCommand(CommandId.New(time), goal.Goal.ChargerDeviceId, s.Type, s.IdempotencyKey), now, s.DueAt),
+            goal.Goal.OwnerId,
+            traceparent,
+            cancelled.Plan.Id,
+            cancelled.Plan.Version);
+        return new CommandBatch([stop], [CommandOutbox.Announce(stop, now)]);
+    }
+
     // Whether the plan's charging is under way now: its latest due start was handed to the charger and no stop after
     // it was confirmed. All versions count, because a re-plan that continued a run made no start of its own.
     private async Task<bool> ChargerChargingAsync(PlanId planId, DateTimeOffset now, CancellationToken cancellationToken)
@@ -479,6 +570,9 @@ internal sealed partial class GoalPlanningService(
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Goal {GoalId}: plan version {Version} confirmed with {Commands} command(s)")]
     private partial void LogConfirmed(string goalId, int version, int commands);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Goal {GoalId} cancelled: plan version {Version}, {Stops} stop(s)")]
+    private partial void LogCancelled(string goalId, int version, int stops);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Goal {GoalId} re-planned: version {Version} ({Reason})")]
     private partial void LogReplanned(string goalId, int version, PlanReason reason);

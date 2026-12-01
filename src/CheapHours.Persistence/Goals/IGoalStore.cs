@@ -64,6 +64,22 @@ public interface IGoalStore
     /// <returns><see cref="GoalWriteOutcome.Stored"/>, or <see cref="GoalWriteOutcome.VersionTaken"/> or <see cref="GoalWriteOutcome.PlanChanged"/> with nothing written.</returns>
     Task<GoalWriteOutcome> ReplanConfirmedAsync(StoredPlan nextVersion, StoredPlan running, CommandBatch commands, DateTimeOffset now, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Cancels a goal, in one transaction (charging-goals spec: cancelling a goal is atomic): checks that the plan is still
+    /// as read, stores <paramref name="cancelled"/> above every version and supersedes every draft or confirmed version
+    /// below it, records the cancel time on the goal and ends its claims at <paramref name="now"/>, cancels the running
+    /// version's unsent commands, and stores the stop with its outbox entry.
+    /// </summary>
+    /// <param name="cancelled">The new <c>Cancelled</c> version; its number is one above the current version read.</param>
+    /// <param name="goal">The goal with its cancel time set.</param>
+    /// <param name="running">The running version, as read, or <see langword="null"/> when none was confirmed.</param>
+    /// <param name="expectedCancelledStarts">The running version's starts the caller decided on as withdrawn; if any is not withdrawn (a dispatcher claimed it meanwhile), nothing is written.</param>
+    /// <param name="stopBatch">The stop the cancel sends, or <see cref="CommandBatch.None"/>.</param>
+    /// <param name="now">The time of the cancel (UTC).</param>
+    /// <param name="cancellationToken">Cancels the write.</param>
+    /// <returns><see cref="GoalWriteOutcome.Stored"/>, or <see cref="GoalWriteOutcome.PlanChanged"/> with nothing written.</returns>
+    Task<GoalWriteOutcome> CancelAsync(StoredPlan cancelled, StoredGoal goal, StoredPlan? running, IReadOnlyCollection<CommandId> expectedCancelledStarts, CommandBatch stopBatch, DateTimeOffset now, CancellationToken cancellationToken);
+
     /// <summary>Reads one of <paramref name="ownerId"/>'s goals.</summary>
     /// <param name="ownerId">The owner (D3).</param>
     /// <param name="goalId">The goal.</param>
@@ -79,13 +95,13 @@ public interface IGoalStore
     /// <returns>The goals, newest first.</returns>
     Task<IReadOnlyList<StoredGoal>> ListAsync(OwnerId ownerId, GoalId? before, int take, CancellationToken cancellationToken);
 
-    /// <summary>Lists every owner's goals that depart after <paramref name="departingAfter"/>; for the trusted worker only.</summary>
+    /// <summary>Lists every owner's goals that depart after <paramref name="departingAfter"/> and were not cancelled; for the trusted worker only.</summary>
     /// <param name="departingAfter">Only goals departing after this time (UTC).</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The goals, earliest departure first.</returns>
     Task<IReadOnlyList<StoredGoal>> ListOpenAsync(DateTimeOffset departingAfter, CancellationToken cancellationToken);
 
-    /// <summary>Lists <paramref name="ownerId"/>'s goals departing in [<paramref name="fromUtc"/>, <paramref name="toUtc"/>).</summary>
+    /// <summary>Lists <paramref name="ownerId"/>'s goals departing in [<paramref name="fromUtc"/>, <paramref name="toUtc"/>) that were not cancelled (savings only).</summary>
     /// <param name="ownerId">The owner (D3).</param>
     /// <param name="fromUtc">The earliest departure included (UTC).</param>
     /// <param name="toUtc">The first departure excluded (UTC).</param>

@@ -14,4 +14,7 @@ public enum PlanStatus
 
     /// <summary>A draft that was not confirmed before its expiry.</summary>
     Expired,
+
+    /// <summary>The goal was cancelled; this version ends the plan and has no slots and no expiry.</summary>
+    Cancelled,
 }

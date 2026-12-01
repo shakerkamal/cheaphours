@@ -135,6 +135,27 @@ public sealed class GoalPlanTests
         Assert.Equal(PlanStatus.Confirmed, plan.StatusAsOf(MadeAt.AddDays(3)));
     }
 
+    // domain-model: "A cancelled plan has nothing to run".
+    [Fact]
+    public void Cancelled_plan_with_a_slot_or_an_expiry_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            new Plan(PlanId, GoalId, Owner, 2, PlanStatus.Cancelled, [new PlanSlot(OneAm, 7400)], 0, 0, false, true, MadeAt));
+        Assert.Throws<ArgumentException>(() =>
+            new Plan(PlanId, GoalId, Owner, 2, PlanStatus.Cancelled, [], 0, 0, false, true, MadeAt, MadeAt.AddMinutes(10)));
+    }
+
+    [Fact]
+    public void Cancelled_plan_keeps_its_status_whenever_it_is_read()
+    {
+        var plan = new Plan(PlanId, GoalId, Owner, 2, PlanStatus.Cancelled, [], 0, 0, false, true, MadeAt);
+
+        Assert.Empty(plan.Slots);
+        Assert.Null(plan.ExpiresAtUtc);
+        Assert.Equal(PlanStatus.Cancelled, plan.StatusAsOf(MadeAt));
+        Assert.Equal(PlanStatus.Cancelled, plan.StatusAsOf(MadeAt.AddDays(3)));
+    }
+
     [Fact]
     public void Plan_version_starts_at_one()
     {

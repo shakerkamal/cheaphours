@@ -5,7 +5,7 @@ import { createClient } from './api.mjs';
 import { priceChart } from './chart.mjs';
 import { ctPerKwh, deviceNames, kw, kwh, label, percent, shortId } from './format.mjs';
 import { collectPages } from './paging.mjs';
-import { confirmDraft, fieldMessages, goalRequest, planView, savingsView } from './plan.mjs';
+import { CANCEL_QUESTION, cancelGoal, cancelledMessage, confirmDraft, fieldMessages, goalRequest, planView, savingsView } from './plan.mjs';
 import { followCommands, isFinal } from './poll.mjs';
 import { createSubmission } from './submit.mjs';
 import { addDays, berlinDate, berlinDayRange, formatDay, formatTime, formatWhen, utcIso } from './time.mjs';
@@ -27,6 +27,7 @@ const state = {
   follow: null,
   goalSubmission: createSubmission(),
   confirmSubmission: createSubmission(),
+  cancelSubmission: createSubmission(),
 };
 
 const api = createClient({
@@ -360,37 +361,56 @@ async function showPlan(goal) {
 
 function renderPlan(plan, goal) {
   state.selectedGoalId = goal.id;
-  const view = planView(plan);
+  const view = planView(plan, { goal });
   const confirmMessage = el('div', { class: 'message', role: 'status' });
   const commands = el('div', {});
   const chartArea = el('div', {}, view.slots.length ? el('p', { class: 'muted', text: 'Loading prices…' }) : null);
 
   const actions = el('div', { class: 'actions' });
-  if (view.canConfirm) {
-    const button = el('button', { type: 'button', text: 'Confirm plan' });
-    button.addEventListener('click', () => confirmPlan(plan, goal, button, confirmMessage));
-    actions.append(button, el('span', { class: 'muted', text: 'Confirm to have the charger start and stop at these times.' }));
-  }
+  const showActions = () => {
+    const children = [];
+    if (view.canConfirm) {
+      const button = el('button', { type: 'button', text: 'Confirm plan' });
+      button.addEventListener('click', () => confirmPlan(plan, goal, button, confirmMessage));
+      children.push(button, el('span', { class: 'muted', text: 'Confirm to have the charger start and stop at these times.' }));
+    }
+    if (view.canCancel) {
+      children.push(el('button', { type: 'button', class: 'danger', text: 'Cancel goal', onclick: askToCancel }));
+    }
+    actions.replaceChildren(...children);
+  };
+  // The first click only asks, in the page; nothing is sent before "Yes, cancel goal".
+  const askToCancel = () => {
+    const yes = el('button', { type: 'button', class: 'danger', text: 'Yes, cancel goal' });
+    const keep = el('button', { type: 'button', class: 'secondary', text: 'Keep goal', onclick: () => showActions() });
+    yes.addEventListener('click', () => cancelSelectedGoal(goal, [yes, keep], confirmMessage, showActions));
+    actions.replaceChildren(el('span', { class: 'question', text: CANCEL_QUESTION }), yes, keep);
+    keep.focus();
+  };
+  showActions();
 
-  $('plan-content').replaceChildren(
+  const content = [
     el('div', { class: 'plan-meta' },
       el('h3', { text: view.heading }),
       badge(plan.status),
       el('span', { class: 'muted', text: view.version }),
       view.expires ? el('span', { class: 'muted', text: view.expires }) : null),
     el('p', { class: 'muted', text: `Charge ${deviceName(goal.vehicleDeviceId)} to ${percent(goal.targetSocPercent)} by ${formatWhen(goal.departureAt, { midSentence: true })}, on ${deviceName(goal.chargerDeviceId)}.` }),
-    figures(view.amounts),
-    ...view.notices.map((n) => el('p', { class: 'notice', text: n })),
-    ...view.proposals.map((p) => el('p', { class: 'notice', text: `${p} (applied when this draft is confirmed)` })),
-    view.runs.length
-      ? el('div', {},
-        el('p', { text: view.summary }),
-        table([{ text: 'When' }, { text: 'Duration' }, { text: 'Power', number: true }], view.runs.map((r) => el('tr', {}, cell(r.when), cell(r.duration), cell(r.power, true)))))
-      : el('p', { class: 'muted', text: 'No charging is planned.' }),
-    actions,
-    confirmMessage,
-    commands,
-    chartArea);
+  ];
+  if (view.cancelled) {
+    content.push(el('p', { class: 'notice', text: `${view.cancelled}. Nothing more is planned or sent for this goal.` }));
+  } else {
+    content.push(
+      figures(view.amounts),
+      ...view.notices.map((n) => el('p', { class: 'notice', text: n })),
+      ...view.proposals.map((p) => el('p', { class: 'notice', text: `${p} (applied when this draft is confirmed)` })),
+      view.runs.length
+        ? el('div', {},
+          el('p', { text: view.summary }),
+          table([{ text: 'When' }, { text: 'Duration' }, { text: 'Power', number: true }], view.runs.map((r) => el('tr', {}, cell(r.when), cell(r.duration), cell(r.power, true)))))
+        : el('p', { class: 'muted', text: 'No charging is planned.' }));
+  }
+  $('plan-content').replaceChildren(...content, actions, confirmMessage, commands, chartArea);
 
   if (view.slots.length) {
     loadPlanChart(plan, goal, chartArea);
@@ -439,12 +459,47 @@ async function confirmPlan(plan, goal, button, message) {
   const shown = renderPlan(outcome.plan, { ...goal, currentPlan: { ...goal.currentPlan, status: outcome.plan.status } });
   const count = outcome.commands.length;
   shown.confirmMessage.replaceChildren(el('p', { class: 'ok', text: `Plan confirmed. ${count} start and stop ${count === 1 ? 'command is' : 'commands are'} scheduled for the charger.` }));
-  followConfirmed(outcome.commands, shown.commands);
+  showCommands(shown.commands, outcome.commands, 'Each command waits for its slot, so most stay Pending until then. This list updates while the tab is open, until every command is done.');
   loadGoals();
   loadSavings();
 }
 
-function followConfirmed(commands, area) {
+async function cancelSelectedGoal(goal, buttons, message, restoreActions) {
+  buttons.forEach((b) => { b.disabled = true; });
+  message.replaceChildren(el('p', { class: 'muted', text: 'Cancelling…' }));
+  const outcome = await cancelGoal({ api, submission: state.cancelSubmission, goalId: goal.id });
+  if (outcome.kind !== 'cancelled') {
+    // The goal and its plan stay shown as they were.
+    restoreActions();
+    if (outcome.kind === 'needs-execute') {
+      message.replaceChildren(el('p', { class: 'problem', text: outcome.message }));
+      return;
+    }
+    const box = problemBox(outcome);
+    if (outcome.unreachable) {
+      box.append(el('p', { text: 'Cancel again to retry; the same request is sent, so the goal is cancelled once.' }));
+    }
+    message.replaceChildren(box);
+    return;
+  }
+
+  const plan = outcome.plan;
+  const shown = renderPlan(plan, {
+    ...goal,
+    ...outcome.goal,
+    currentPlan: { ...goal.currentPlan, id: plan.id, version: plan.version, status: plan.status, expiresAt: null },
+  });
+  shown.confirmMessage.replaceChildren(el('p', { class: 'ok', text: cancelledMessage(outcome.commands) }));
+  if (outcome.commands.length > 0) {
+    showCommands(shown.commands, outcome.commands, 'The stop is sent at once. This list updates while the tab is open, until it is done.');
+  } else {
+    stopFollowing();
+  }
+  loadGoals();
+  loadSavings();
+}
+
+function showCommands(area, commands, intro) {
   stopFollowing();
   const rows = new Map();
   // Rows are named by what the command does; the id is only in the hover title.
@@ -455,7 +510,7 @@ function followConfirmed(commands, area) {
   });
   area.replaceChildren(
     el('h3', { text: 'Commands' }),
-    el('p', { class: 'muted', text: 'Each command waits for its slot, so most stay Pending until then. This list updates while the tab is open, until every command is done.' }),
+    el('p', { class: 'muted', text: intro }),
     table([{ text: 'Command' }, { text: 'State' }, { text: 'Attempts', number: true }, { text: 'Updated' }], body));
 
   state.follow = followCommands({

@@ -112,6 +112,26 @@ public sealed class PlanConfirmEndpointTests(SharedApi shared) : IClassFixture<S
         Assert.Equal(2, (await new CommandStore(shared.Database).ListForPlanAsync(planId, Ct)).Count);
     }
 
+    // planning-api: "Plan of a cancelled goal".
+    [Fact]
+    public async Task Plan_of_a_goal_cancelled_while_its_draft_was_valid_gets_409_and_no_command()
+    {
+        var goal = await PlanSeeds.GoalAsync(shared.Database, OwnerA, Departure(), 1m, 2m);
+        var planId = await PlanIdAsync(goal);
+        using var client = shared.Api.CreateClient(ApiFactory.ExecuteKeyA);
+        using (var cancel = new HttpRequestMessage(HttpMethod.Post, new Uri($"/v1/goals/{goal}/cancel", UriKind.Relative)))
+        {
+            cancel.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+            using var cancelled = await client.SendAsync(cancel, Ct);
+            Assert.Equal(HttpStatusCode.Accepted, cancelled.StatusCode);
+        }
+
+        using var response = await ConfirmAsync(client, planId, Guid.NewGuid().ToString());
+
+        await AssertProblemAsync(response, HttpStatusCode.Conflict, "conflict");
+        Assert.Empty(await new CommandStore(shared.Database).ListForPlanAsync(planId, Ct));
+    }
+
     private static DateTimeOffset Departure() => SlotGrid.Floor(DateTimeOffset.UtcNow).AddHours(13);
 
     private static async Task<string[]> CommandIdsAsync(HttpResponseMessage response) =>

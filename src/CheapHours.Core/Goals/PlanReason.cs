@@ -14,4 +14,7 @@ public enum PlanReason
 
     /// <summary>The vehicle's reported charge drifted from what the plan expected.</summary>
     ChargeDrift,
+
+    /// <summary>The owner cancelled the goal.</summary>
+    Cancelled,
 }

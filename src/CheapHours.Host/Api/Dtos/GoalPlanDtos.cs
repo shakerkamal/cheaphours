@@ -16,7 +16,8 @@ internal sealed record CreateGoalRequest(DeviceId VehicleDeviceId, DeviceId Char
 /// <param name="ChargerDeviceId">The charger to command.</param>
 /// <param name="TargetSocPercent">The target state of charge.</param>
 /// <param name="DepartureAt">When the car must be ready (UTC).</param>
-internal sealed record GoalDto(GoalId Id, DeviceId VehicleDeviceId, DeviceId ChargerDeviceId, int TargetSocPercent, DateTimeOffset DepartureAt);
+/// <param name="CancelledAt">When the goal was cancelled (UTC), or null while it was not.</param>
+internal sealed record GoalDto(GoalId Id, DeviceId VehicleDeviceId, DeviceId ChargerDeviceId, int TargetSocPercent, DateTimeOffset DepartureAt, DateTimeOffset? CancelledAt);
 
 /// <summary>One goal in <c>GET /v1/goals</c>, with its current plan's status.</summary>
 /// <param name="Id">The goal id.</param>
@@ -24,13 +25,14 @@ internal sealed record GoalDto(GoalId Id, DeviceId VehicleDeviceId, DeviceId Cha
 /// <param name="ChargerDeviceId">The charger to command.</param>
 /// <param name="TargetSocPercent">The target state of charge.</param>
 /// <param name="DepartureAt">When the car must be ready (UTC).</param>
+/// <param name="CancelledAt">When the goal was cancelled (UTC), or null while it was not.</param>
 /// <param name="CurrentPlan">The goal's current plan version; read it in full at <c>/v1/goals/{id}/plan</c>.</param>
-internal sealed record GoalSummaryDto(GoalId Id, DeviceId VehicleDeviceId, DeviceId ChargerDeviceId, int TargetSocPercent, DateTimeOffset DepartureAt, PlanSummaryDto CurrentPlan);
+internal sealed record GoalSummaryDto(GoalId Id, DeviceId VehicleDeviceId, DeviceId ChargerDeviceId, int TargetSocPercent, DateTimeOffset DepartureAt, DateTimeOffset? CancelledAt, PlanSummaryDto CurrentPlan);
 
 /// <summary>A goal's current plan version, as listed with the goal.</summary>
 /// <param name="Id">The plan id.</param>
 /// <param name="Version">The current version.</param>
-/// <param name="Status">Draft, confirmed, superseded or expired; the same status <c>GET /v1/goals/{id}/plan</c> shows.</param>
+/// <param name="Status">Draft, confirmed, superseded, expired or cancelled; the same status <c>GET /v1/goals/{id}/plan</c> shows.</param>
 /// <param name="ExpiresAt">When a draft expires (UTC); absent once confirmed.</param>
 internal sealed record PlanSummaryDto(PlanId Id, int Version, PlanStatus Status, DateTimeOffset? ExpiresAt);
 
@@ -43,7 +45,7 @@ internal sealed record GoalCreatedResponse(GoalDto Goal, PlanDto Plan);
 /// <param name="Id">The plan id.</param>
 /// <param name="GoalId">The goal it serves.</param>
 /// <param name="Version">The plan version; re-planning creates a new one.</param>
-/// <param name="Status">Draft, confirmed, superseded or expired.</param>
+/// <param name="Status">Draft, confirmed, superseded, expired or cancelled (the goal was cancelled; no slots, zero costs).</param>
 /// <param name="Slots">The chosen 15-minute slots.</param>
 /// <param name="ExpectedCostEur">The plan's expected cost in EUR (exchange price only).</param>
 /// <param name="ArrivalCostEur">The cost of charging on arrival instead, in EUR.</param>
@@ -88,3 +90,9 @@ internal sealed record PlanSlotDto(DateTimeOffset Start, DateTimeOffset End, int
 /// <param name="Plan">The confirmed plan.</param>
 /// <param name="Commands">The created commands; follow each at <c>/v1/commands/{id}</c>.</param>
 internal sealed record PlanConfirmedResponse(PlanDto Plan, IReadOnlyList<CommandAcceptedResponse> Commands);
+
+/// <summary>The response to <c>POST /v1/goals/{id}/cancel</c>: the cancelled goal, its cancelled plan and the commands the cancel created.</summary>
+/// <param name="Goal">The goal, showing when it was cancelled.</param>
+/// <param name="Plan">The plan's new version, with status <c>Cancelled</c> and no slots.</param>
+/// <param name="Commands">One stop when the plan may have charging under way, otherwise none; follow it at <c>/v1/commands/{id}</c>.</param>
+internal sealed record GoalCancelledResponse(GoalDto Goal, PlanDto Plan, IReadOnlyList<CommandAcceptedResponse> Commands);

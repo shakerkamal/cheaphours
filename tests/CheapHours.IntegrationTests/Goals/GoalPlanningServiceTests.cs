@@ -320,6 +320,36 @@ public sealed class GoalPlanningServiceTests(MongoFixture mongo) : IAsyncLifetim
         Assert.Equal(PlanStatus.Confirmed, added.Version.Plan.Status);
     }
 
+    // planning-api: "Cancelled goal".
+    [Fact]
+    public async Task Changing_a_cancelled_goal_is_a_conflict_and_adds_no_version()
+    {
+        var planned = Assert.IsType<GoalOutcome.Planned>(await CreateAsync());
+        Assert.IsType<CancelOutcome.Cancelled>(await _service.CancelAsync(Owner, planned.Goal.Goal.Id, Ct));
+
+        var conflict = Assert.IsType<GoalOutcome.Conflict>(await _service.ChangeAsync(Owner, planned.Goal.Goal.Id, 90, null, Ct));
+
+        Assert.Contains("cancelled", conflict.Detail, StringComparison.Ordinal);
+        Assert.Equal([PlanStatus.Superseded, PlanStatus.Cancelled], (await Plans.ListVersionsAsync(planned.Goal.Goal.Id, Ct)).Select(v => v.Plan.Status));
+    }
+
+    // charging-goals: "Cancelled goals are never re-planned", for a re-plan that read the goal before the cancel.
+    [Fact]
+    public async Task Re_plan_of_a_goal_read_before_its_cancel_adds_no_version()
+    {
+        var planned = Assert.IsType<GoalOutcome.Planned>(await CreateAsync());
+        var readBefore = planned.Goal;
+        Assert.IsType<CancelOutcome.Cancelled>(await _service.CancelAsync(Owner, planned.Goal.Goal.Id, Ct));
+        await SeedPricesAsync(Midnight, Departure, 50m);
+
+        foreach (var reason in new[] { PlanReason.PricesPublished, PlanReason.ChargeDrift })
+        {
+            Assert.IsType<ReplanOutcome.Skipped>(await _service.ReplanAsync(readBefore, reason, reportedSocPercent: 20m, Ct));
+        }
+
+        Assert.Equal(2, (await Plans.ListVersionsAsync(planned.Goal.Goal.Id, Ct)).Count);
+    }
+
     private Task<GoalOutcome> CreateAsync() =>
         _service.CreateAsync(Owner, new GoalRequest(_vehicle, _charger, 80, Departure), Ct);
 

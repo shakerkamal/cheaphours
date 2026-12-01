@@ -85,6 +85,20 @@ public sealed class DriftCheckTests(MongoFixture mongo, RabbitMqFixture rabbit) 
         Assert.Single(await Plans.ListVersionsAsync(stale, Ct));
     }
 
+    // charging-goals: "Drift after a cancel".
+    [Fact]
+    public async Task Drift_after_a_cancel_adds_no_version()
+    {
+        var (goal, vehicle) = await ConfirmedGoalAsync("cancelled");
+        var planning = _workers[0].Services.GetRequiredService<GoalPlanningService>();
+        Assert.IsType<CancelOutcome.Cancelled>(await planning.CancelAsync(Owner, goal, Ct));
+        await GoalSeeds.SetChargeAsync(_database, vehicle, 30.0, DateTimeOffset.UtcNow);
+
+        Assert.True(await Drift(_workers[0]).CheckOnceAsync(Ct));
+
+        Assert.Equal([PlanStatus.Superseded, PlanStatus.Cancelled], (await Plans.ListVersionsAsync(goal, Ct)).Select(v => v.Plan.Status));
+    }
+
     [Fact]
     public async Task Two_workers_run_one_check()
     {

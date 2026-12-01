@@ -19,6 +19,9 @@ public sealed class GoalStore(IMongoDatabase database) : IGoalStore
     private static readonly FilterDefinitionBuilder<GoalClaimDocument> ClaimFilter = Builders<GoalClaimDocument>.Filter;
     private static readonly FilterDefinitionBuilder<PlanDocument> PlanFilter = Builders<PlanDocument>.Filter;
 
+    // A missing field matches too: goals stored before cancelling existed were never cancelled.
+    private static readonly FilterDefinition<GoalDocument> NotCancelled = Filter.Eq(d => d.CancelledAt, null);
+
     private readonly IMongoDatabase _database = database ?? throw new ArgumentNullException(nameof(database));
     private readonly IMongoCollection<GoalDocument> _goals = Goals(database);
     private readonly IMongoCollection<GoalClaimDocument> _claims = database.GetCollection<GoalClaimDocument>(MongoIndexes.GoalClaims);
@@ -150,6 +153,110 @@ public sealed class GoalStore(IMongoDatabase database) : IGoalStore
     }
 
     /// <inheritdoc/>
+    public async Task<GoalWriteOutcome> CancelAsync(
+        StoredPlan cancelled,
+        StoredGoal goal,
+        StoredPlan? running,
+        IReadOnlyCollection<CommandId> expectedCancelledStarts,
+        CommandBatch stopBatch,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(cancelled);
+        ArgumentNullException.ThrowIfNull(goal);
+        ArgumentNullException.ThrowIfNull(expectedCancelledStarts);
+        ArgumentNullException.ThrowIfNull(stopBatch);
+        if (cancelled.Plan.Status != PlanStatus.Cancelled || goal.CancelledAt is not { } cancelledAt)
+        {
+            throw new ArgumentException("A cancel stores a cancelled plan version for a goal that carries its cancel time.", nameof(cancelled));
+        }
+
+        var plan = cancelled.Plan;
+        var id = goal.Goal.Id.Value;
+        try
+        {
+            await InTransactionAsync(
+                async (session, ct) =>
+                {
+                    // 1. The plan is still as read: no version above the one read (the insert fails on a taken
+                    // version), the running version still confirmed, and no draft below confirmed meanwhile.
+                    await _plans.InsertOneAsync(session, PlanDocumentMapper.ToDocument(cancelled), cancellationToken: ct).ConfigureAwait(false);
+                    var confirmedBelow = PlanFilter.Eq(d => d.PlanId, plan.Id.Value)
+                        & PlanFilter.Lt(d => d.Version, plan.Version)
+                        & PlanFilter.Eq(d => d.Status, PlanStatus.Confirmed);
+                    if (running is not null)
+                    {
+                        confirmedBelow &= PlanFilter.Ne(d => d.Id, running.VersionId);
+                    }
+
+                    if (await HasVersionAboveAsync(session, plan.Id, plan.Version, status: null, ct).ConfigureAwait(false)
+                        || await _plans.Find(session, confirmedBelow).AnyAsync(ct).ConfigureAwait(false))
+                    {
+                        throw new PlanChangedException();
+                    }
+
+                    // 2. Every draft or confirmed version below the cancelled one is superseded.
+                    if (running is not null)
+                    {
+                        await SupersedeRunningAsync(session, running, ct).ConfigureAwait(false);
+                    }
+
+                    await _plans.UpdateManyAsync(
+                        session,
+                        PlanFilter.Eq(d => d.PlanId, plan.Id.Value)
+                        & PlanFilter.Lt(d => d.Version, plan.Version)
+                        & PlanFilter.In(d => d.Status, [PlanStatus.Draft, PlanStatus.Confirmed]),
+                        Builders<PlanDocument>.Update.Set(d => d.Status, PlanStatus.Superseded),
+                        cancellationToken: ct).ConfigureAwait(false);
+
+                    // 3. The goal is cancelled once, and its devices are free from now on.
+                    var marked = await _goals.UpdateOneAsync(
+                        session,
+                        Filter.Eq(d => d.Id, id) & Filter.Eq(d => d.OwnerId, goal.Goal.OwnerId.Value) & NotCancelled,
+                        Builders<GoalDocument>.Update
+                            .Set(d => d.CancelledAt, UtcTime.ToBson(cancelledAt))
+                            .Set(d => d.UpdatedAt, UtcTime.ToBson(goal.UpdatedAt)),
+                        cancellationToken: ct).ConfigureAwait(false);
+                    if (marked.ModifiedCount == 0)
+                    {
+                        throw new PlanChangedException();
+                    }
+
+                    await _claims.UpdateManyAsync(
+                        session,
+                        ClaimFilter.Eq(c => c.GoalId, id),
+                        Builders<GoalClaimDocument>.Update.Set(c => c.Until, UtcTime.ToBson(now)),
+                        cancellationToken: ct).ConfigureAwait(false);
+
+                    // 4. The running version's unsent commands are withdrawn; a start the caller expected to withdraw
+                    // but a dispatcher claimed meanwhile means the caller decided on stale commands.
+                    IReadOnlyList<CommandId> withdrawn = running is null
+                        ? []
+                        : await CommandStore.CancelUnsentAsync(_commands, _outbox, session, plan.Id, running.Plan.Version, $"Cancelled by {cancelled.VersionId}", now, ct).ConfigureAwait(false);
+                    if (expectedCancelledStarts.Except(withdrawn).Any())
+                    {
+                        throw new PlanChangedException();
+                    }
+
+                    // 5. The stop, if any, with its outbox entry.
+                    await CommandStore.InsertAsync(_commands, session, stopBatch.Commands, ct).ConfigureAwait(false);
+                    await OutboxStore.AddAsync(_outbox, session, stopBatch.Announcements, ct).ConfigureAwait(false);
+                    return true;
+                },
+                cancellationToken).ConfigureAwait(false);
+            return GoalWriteOutcome.Stored;
+        }
+        catch (MongoWriteException ex) when (ex.WriteError.Category == ServerErrorCategory.DuplicateKey)
+        {
+            return GoalWriteOutcome.PlanChanged;
+        }
+        catch (PlanChangedException)
+        {
+            return GoalWriteOutcome.PlanChanged;
+        }
+    }
+
+    /// <inheritdoc/>
     public async Task<GoalWriteOutcome> CreateAsync(StoredGoal goal, StoredPlan firstVersion, DateTimeOffset now, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(goal);
@@ -237,7 +344,7 @@ public sealed class GoalStore(IMongoDatabase database) : IGoalStore
     /// <inheritdoc/>
     public async Task<IReadOnlyList<StoredGoal>> ListOpenAsync(DateTimeOffset departingAfter, CancellationToken cancellationToken)
     {
-        var documents = await _goals.Find(Filter.Gt(d => d.DepartureAt, UtcTime.ToBson(departingAfter)))
+        var documents = await _goals.Find(Filter.Gt(d => d.DepartureAt, UtcTime.ToBson(departingAfter)) & NotCancelled)
             .SortBy(d => d.DepartureAt)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         return [.. documents.Select(ToStored)];
@@ -249,7 +356,8 @@ public sealed class GoalStore(IMongoDatabase database) : IGoalStore
         var documents = await _goals.Find(
                 Filter.Eq(d => d.OwnerId, ownerId.Value)
                 & Filter.Gte(d => d.DepartureAt, UtcTime.ToBson(fromUtc))
-                & Filter.Lt(d => d.DepartureAt, UtcTime.ToBson(toUtc)))
+                & Filter.Lt(d => d.DepartureAt, UtcTime.ToBson(toUtc))
+                & NotCancelled)
             .SortBy(d => d.DepartureAt)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         return [.. documents.Select(ToStored)];
@@ -266,13 +374,15 @@ public sealed class GoalStore(IMongoDatabase database) : IGoalStore
         PlanId = stored.PlanId.Value,
         CreatedAt = UtcTime.ToBson(stored.CreatedAt),
         UpdatedAt = UtcTime.ToBson(stored.UpdatedAt),
+        CancelledAt = stored.CancelledAt is { } cancelled ? UtcTime.ToBson(cancelled) : null,
     };
 
     private static StoredGoal ToStored(GoalDocument d) => new(
         new Goal(GoalId.Parse(d.Id), OwnerId.Parse(d.OwnerId), DeviceId.Parse(d.VehicleDeviceId), DeviceId.Parse(d.ChargerDeviceId), d.TargetSocPercent, UtcTime.FromBson(d.DepartureAt)),
         PlanId.Parse(d.PlanId),
         UtcTime.FromBson(d.CreatedAt),
-        UtcTime.FromBson(d.UpdatedAt));
+        UtcTime.FromBson(d.UpdatedAt),
+        UtcTime.FromBson(d.CancelledAt));
 
     private static IMongoCollection<GoalDocument> Goals(IMongoDatabase database)
     {
