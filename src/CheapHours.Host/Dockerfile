@@ -4,7 +4,7 @@
 
 # The output is framework-dependent IL, the same for every platform, so it is built once on the build machine's
 # own platform and copied into each target platform's runtime image (no emulated SDK).
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0.401@sha256:e70cdb7f80b0348f5cb85f19a8f670fca061f033d57eed12fa003d58b0e06317 AS build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:11.0.100@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599 AS build
 WORKDIR /src
 
 # Restore first, from the project files and lock files only, so this layer is cached until a dependency changes.
