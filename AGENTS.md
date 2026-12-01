@@ -22,11 +22,8 @@ page is binding.
 
 ## Status
 
-**Next:** cancelling a goal (`POST /v1/goals/{id}/cancel` and a "Cancel goal" button in the owner dashboard,
-`add-goal-cancel`) is applied, its gate is green and it was checked against the running stack (the documented cancel stopped
-the simulated charger within two seconds; the dashboard's cancel, keep and read-key message work); waiting for the
-user's review, then a pull request and the archive. The CheapHours Assistant's
-`cancel_charging` tool needs it.
+**Next:** the CheapHours Assistant (separate repo) takes the `/v1` contract with `POST /v1/goals/{id}/cancel` for its
+`cancel_charging` tool; then delivery (Helm chart, k6 load test, the demo video).
 
 ### Done
 
